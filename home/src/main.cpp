@@ -239,13 +239,22 @@ int main(int argc, char **argv) {
     int frames = 0;
     double worst = 0;
     bool first_frame = true;
+    bool was_rendering = true;
     for (bool running = true; running;) {
         luna.pump();
         if (*mounts == 3 && try_jail_mounts && shell::now_ms() >= next_mount_retry) {
             *mounts = 2;
             try_jail_mounts();
         }
-        for (SDL_Event e; SDL_PollEvent(&e);) {
+        SDL_Event e;
+        bool got = false;
+        if (was_rendering || first_frame) {
+            got = SDL_PollEvent(&e) != 0;
+        } else {
+            int timeout = home.has_urgent_timer() ? 8 : (home.is_foreground() ? 16 : 100);
+            got = SDL_WaitEventTimeout(&e, timeout) != 0;
+        }
+        for (; got; got = SDL_PollEvent(&e) != 0) {
             if (e.type == SDL_QUIT) running = false;
             if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
                 SDL_Keycode key = e.key.keysym.sym;
@@ -281,23 +290,45 @@ int main(int argc, char **argv) {
         Uint64 now = SDL_GetPerformanceCounter();
         double dt = double(now - last) / freq;
         last = now;
-        if (dt > 0.1) LOG("home: slow frame %.0f ms", dt * 1000);
-        worst = std::max(worst, dt);
-        if (++frames, now - stats_start >= 5 * freq) {
-            LOG("home: %.1f fps, worst frame %.1f ms", frames / (double(now - stats_start) / freq),
-                worst * 1000);
-            stats_start = now;
-            frames = 0;
-            worst = 0;
+
+        // Smooth vsync-locked timestep: when waking from idle, step by one
+        // 60 Hz frame instead of the idle sleep gap; when animating continuously
+        // on a 60 Hz panel, absorb +/-5 ms Wayland callback jitter so springs
+        // don't oscillate in velocity between alternating frames.
+        float step_dt;
+        if (!was_rendering) {
+            step_dt = 1.f / 60.f;
+        } else if (dt >= 0.011 && dt <= 0.022) {
+            step_dt = 1.f / 60.f;
+        } else {
+            step_dt = float(std::min(dt, 0.05));
         }
 
-        // Clamp long gaps (window hidden, debugger) so springs don't jump.
-        home.update(float(std::min(dt, 0.1)));
+        home.update(step_dt);
+        if (!home.needs_render() && !first_frame) {
+            was_rendering = false;
+            continue;
+        }
+
+        if (was_rendering && !first_frame) {
+            if (dt > 0.1) LOG("home: slow frame %.0f ms", dt * 1000);
+            worst = std::max(worst, dt);
+        }
         // A full clear lets Mali's tiler skip loading the previous frame.
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         home.render(painter);
         SDL_GL_SwapWindow(window);
+        was_rendering = true;
+        if (++frames, now - stats_start >= 5 * freq) {
+            if (worst > 0) {
+                LOG("home: %d frames in %.1fs, worst frame %.1f ms", frames,
+                    double(now - stats_start) / freq, worst * 1000);
+            }
+            stats_start = now;
+            frames = 0;
+            worst = 0;
+        }
         if (first_frame) {
             // The TV takes a while to show a new window; the first swap waits for it.
             LOG("home: first frame shown at %.0f ms", double(SDL_GetPerformanceCounter() - t0) * 1000 / freq);

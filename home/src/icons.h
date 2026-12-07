@@ -25,8 +25,8 @@ public:
     // The solid colour around the icon's edge, if it has one (0xRRGGBB):
     // full-square store icons look seamless on a tile of that colour.
     bool edge_color(const std::string &path, uint32_t *color) const;
-    // Uploads finished icons; call once per frame on the GL thread.
-    void upload_ready();
+    // Uploads finished icons; call once per frame on the GL thread. True if any uploaded.
+    bool upload_ready();
     // Decodes and uploads these icons before returning (or gives up after
     // timeout_ms), so the first frame already has them.
     void load_now(const std::vector<std::string> &paths, int timeout_ms);

@@ -2,6 +2,7 @@
 
 #include "fonts.h"
 #include "log.h"
+#include "shell_state.h"
 
 #include <SDL_image.h>
 
@@ -25,7 +26,7 @@ constexpr float kIcon = 34, kTextLeft = 26;
 // The home screen's springs: quick, not bouncy.
 constexpr float kFocusStiffness = 260, kFocusDamping = 26;
 constexpr float kSlideStiffness = 300, kSlideDamping = 30;
-constexpr float kToastTime = 3;
+constexpr uint64_t kToastTimeMs = 3000;
 
 const std::vector<std::string> kQuickTiles = {"pictureMode", "eyeComfortMode", "soundMode",
                                               "soundOutput", "sleepTimer", "energySaving"};
@@ -137,7 +138,7 @@ Texture Panel::icon(const std::string &name) {
     Texture t;
     if (SDL_Surface *s = IMG_Load((icons_dir_ + "/" + name + ".png").c_str())) {
         if (SDL_Surface *rgba = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ABGR8888, 0)) {
-            if (rgba->pitch == rgba->w * 4) t = upload_rgba(rgba->pixels, rgba->w, rgba->h);
+            if (rgba->pitch == rgba->w * 4) t = upload_rgba(rgba->pixels, rgba->w, rgba->h, rgba->w > 64);
             SDL_FreeSurface(rgba);
         }
         SDL_FreeSurface(s);
@@ -395,6 +396,7 @@ void Panel::rebuild(Page &page) {
 }
 
 void Panel::refresh(Cell &cell) {
+    bool changed = false;
     if (!cell.label.id && !cell.label_text.empty()) {
         float room = cell.rect.w - 2 * kTextLeft;
         if (cell.type == Type::kButton) room = cell.rect.w - 20;
@@ -407,19 +409,25 @@ void Panel::refresh(Cell &cell) {
                          : cell.type == Type::kButton ? value_font_
                                                       : label_font_;
         cell.label = text(font, fit(font, cell.label_text, room));
+        changed = true;
     }
     std::string value = cell.value_text;
     if (!cell.id.empty()) {
         const Setting &s = tv_->get(cell.id);
+        if (cell.disabled != s.disabled || cell.toggle_on != (s.value == "on")) changed = true;
         cell.disabled = s.disabled;
         cell.toggle_on = s.value == "on";
         if (!cell.toggle) value = tv_->text(cell.id);
     }
     if (cell.type == Type::kButton || cell.type == Type::kHeader || cell.toggle || cell.check) value.clear();
     // Re-render only when the text changed (sliders change it on every step).
-    if (cell.value.id && cell.shown == value) return;
+    if (cell.value.id && cell.shown == value) {
+        if (changed) dirty_ = true;
+        return;
+    }
     destroy(cell.value);
     cell.shown = value;
+    dirty_ = true;
     if (value.empty()) return;
     float room = cell.type == Type::kTile ? cell.rect.w - kTextLeft - kIcon - 18 - 16 : cell.rect.w * 0.45f;
     cell.value = text(value_font_, fit(value_font_, value, room));
@@ -452,6 +460,7 @@ void Panel::push(Page::Kind kind, const std::string &title, const std::string &a
     slide_.snap(0);
     slide_.target = 1;
     slide_dir_ = 1;
+    dirty_ = true;
 }
 
 void Panel::pop() {
@@ -468,6 +477,7 @@ void Panel::pop() {
     slide_.snap(0);
     slide_.target = 1;
     slide_dir_ = -1;
+    dirty_ = true;
 }
 
 void Panel::load_backdrop() {
@@ -485,6 +495,7 @@ void Panel::load_backdrop() {
             destroy(backdrop_);
             backdrop_ = upload_rgba(rgba->pixels, rgba->w, rgba->h);
             backdrop_version_++;
+            dirty_ = true;
         }
         SDL_FreeSurface(rgba);
     }
@@ -523,6 +534,7 @@ void Panel::open(Root root, bool over_home) {
         tv_->load(ids);
     }
     open_ = true;
+    dirty_ = true;
     anim_.target = 1;
     active_on_ = true;
     active_.target = 1;
@@ -544,6 +556,7 @@ void Panel::open(Root root, bool over_home) {
 void Panel::set_active(bool active) {
     active_on_ = active;
     active_.target = active ? 1 : 0;
+    dirty_ = true;
 }
 
 void Panel::set_inputs(const std::vector<Input> &inputs) {
@@ -557,6 +570,7 @@ void Panel::close(bool fade) {
     if (!fade) anim_.snap(0);
     if (bt_->searching()) bt_->search(false);
     bt_->set_active(false);
+    dirty_ = true;
 }
 
 // --- Focus and keys --------------------------------------------------------
@@ -576,6 +590,7 @@ void Panel::set_focus(int row, int col) {
     Cell &f = page.cells[page.grid[page.row][page.col]];
     f.focus.target = 1;
     page.highlight.target = f.type == Type::kHeader ? f.rect.y + page.scroll.x : f.rect.y;
+    dirty_ = true;
 }
 
 void Panel::move_focus(int dr, int dc) {
@@ -593,6 +608,7 @@ void Panel::move_focus(int dr, int dc) {
     }
     if (row < 0 || row >= int(page.grid.size())) {
         page.highlight.v += dr * 300;  // bump at the ends, like Home's menus
+        dirty_ = true;
         return;
     }
     // The column nearest the focused cell's centre.
@@ -770,25 +786,50 @@ void Panel::devices_changed() {
 void Panel::show_toast(const std::string &message) {
     destroy(toast_);
     toast_ = text(small_font_, fit(small_font_, message, kPanelW - 56));
-    toast_time_ = kToastTime;
+    toast_until_ = shell::now_ms() + kToastTimeMs;
+    dirty_ = true;
 }
 
 // --- Frame -----------------------------------------------------------------
 
 void Panel::update(float dt) {
-    anim_.step(dt, kFocusStiffness, kFocusDamping);
-    active_.step(dt, kFocusStiffness, kFocusDamping);
-    slide_.step(dt, kSlideStiffness, kSlideDamping);
+    bool animating = false;
+    auto step_unit = [&](Spring &s, float stiff, float damp) {
+        if (s.active(0.0005f, 0.005f)) {
+            animating = true;
+            s.step(dt, stiff, damp, 0.0005f, 0.005f);
+        }
+    };
+    auto step_px = [&](Spring &s, float stiff, float damp) {
+        if (s.active(0.05f, 0.5f)) {
+            animating = true;
+            s.step(dt, stiff, damp, 0.05f, 0.5f);
+        }
+    };
+
+    step_unit(anim_, kFocusStiffness, kFocusDamping);
+    step_unit(active_, kFocusStiffness, kFocusDamping);
+    step_unit(slide_, kSlideStiffness, kSlideDamping);
     Page &page = *stack_.back();
     height_.target = std::min(page.height, max_height());
-    height_.step(dt, kSlideStiffness, kSlideDamping);
+    step_px(height_, kSlideStiffness, kSlideDamping);
     width_.target = width_of(*stack_.front());
-    width_.step(dt, kSlideStiffness, kSlideDamping);
-    page.scroll.step(dt, kFocusStiffness, kFocusDamping);
+    step_px(width_, kSlideStiffness, kSlideDamping);
+    step_px(page.scroll, kFocusStiffness, kFocusDamping);
     if (Cell *f = focused(); f && f->type == Type::kHeader) page.highlight.target = f->rect.y + page.scroll.x;
-    page.highlight.step(dt, kFocusStiffness, kFocusDamping);
-    for (Cell &c : page.cells) c.focus.step(dt, kFocusStiffness, kFocusDamping);
-    if (toast_time_ > 0) toast_time_ -= dt;
+    step_px(page.highlight, kFocusStiffness, kFocusDamping);
+    for (Cell &c : page.cells) step_unit(c.focus, kFocusStiffness, kFocusDamping);
+    if (toast_until_) {
+        uint64_t now = shell::now_ms();
+        if (now >= toast_until_) {
+            toast_until_ = 0;
+            animating = true;
+        } else if (toast_until_ - now <= 350) {
+            animating = true;
+        }
+    }
+    needs_render_ = animating || dirty_;
+    dirty_ = false;
 }
 
 void Panel::draw_cell(Painter &p, Page &page, Cell &cell, float ox, float oy, float alpha) {
@@ -887,8 +928,12 @@ void Panel::draw_cell(Painter &p, Page &page, Cell &cell, float ox, float oy, fl
 }
 
 void Panel::draw_page(Painter &p, Page &page, float ox, float oy, float alpha) {
+    float top_clip = oy + (has_header(page) ? kPad + kHeaderH : 0);
+    float bot_clip = oy + std::round(height_.x);
     for (Cell &c : page.cells) {
         if (c.type == Type::kHeader) continue;
+        float cy = oy - page.scroll.x + c.rect.y;
+        if (cy + c.rect.h + kGrow < top_clip || cy - kGrow > bot_clip) continue;
         draw_cell(p, page, c, ox, oy - page.scroll.x, alpha);
     }
 }
@@ -900,7 +945,7 @@ void Panel::render(Painter &p) {
     Rect pr = rect();
 
     // The same glass as Home's menus.
-    p.shadow(pr, kPanelRadius, 40, rgb(0x000000, 0.45f), a);
+    p.shadow(pr, kPanelRadius, 40, rgb(0x000000, 0.45f), a, a >= 0.999f);
     if (over_home_ && backdrop_.id) {
         p.set_backdrop(backdrop_);
         p.glass(pr, kPanelRadius, rgb(0x0b1016, 0.45f), a);
@@ -932,10 +977,14 @@ void Panel::render(Painter &p) {
     }
     glDisable(GL_SCISSOR_TEST);
 
-    if (toast_time_ > 0 && toast_.id) {
-        float ta = std::min(1.f, toast_time_ / 0.3f) * a;
-        Rect t{pr.x + 8, pr.y + pr.h + 14, pr.w - 16, float(toast_.h) + 28};
-        p.fill(t, t.h / 2, rgb(0x3a1d1d, 0.95f), rgb(0x3a1d1d, 0.95f), ta);
-        p.text(std::round(t.x + (t.w - toast_.w) / 2), std::round(t.y + 14), toast_, rgb(0xffd7d7), ta);
+    if (toast_until_ && toast_.id) {
+        uint64_t now = shell::now_ms();
+        if (now < toast_until_) {
+            float left = float(toast_until_ - now) / 1000.f;
+            float ta = std::min(1.f, left / 0.3f) * a;
+            Rect t{pr.x + 8, pr.y + pr.h + 14, pr.w - 16, float(toast_.h) + 28};
+            p.fill(t, t.h / 2, rgb(0x3a1d1d, 0.95f), rgb(0x3a1d1d, 0.95f), ta);
+            p.text(std::round(t.x + (t.w - toast_.w) / 2), std::round(t.y + 14), toast_, rgb(0xffd7d7), ta);
+        }
     }
 }

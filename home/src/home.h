@@ -48,6 +48,10 @@ public:
     void options();         // Play/Pause: the focused tile's menu, like a long press
     void update(float dt);
     void render(Painter &p);
+    bool needs_render() const { return needs_render_; }
+    bool is_foreground() const { return foreground_home_; }
+    bool has_urgent_timer() const { return launch_at_ms_ != 0 || tile_left_out_ || (holding_ && !held_long_); }
+    void mark_dirty(int frames = 2) { dirty_ = std::max(dirty_, frames); }
 
     // All of LG's launch points; the layout decides order and what is hidden.
     void set_apps(const std::vector<App> &apps);
@@ -81,6 +85,9 @@ private:
         App app;
         Texture name;   // in-tile title
         Texture label;  // caption under the focused grid tile
+        Texture icon;   // cached from icons_
+        Color top{}, bottom{};
+        bool cached = false;
         Spring focus;
         Spring lean_x, lean_y;  // -1..1, see kLean* in home.cpp
         Spring x, y;            // drawn position, sliding to its slot
@@ -178,7 +185,7 @@ private:
 
     // OK (or the pointer button) held down, for long presses.
     bool holding_ = false, held_long_ = false, hold_pointer_ = false;
-    float hold_time_ = 0;
+    uint64_t hold_start_ms_ = 0;
 
     bool pointer_ = false;  // the pointer is in use (until a key is pressed)
     float px_ = 0, py_ = 0;
@@ -200,14 +207,16 @@ private:
     std::string launched_;    // the app last opened from a tile
     int launches_ = 0;        // tiles opened, so each opening is new to the compositor
     std::string tile_sent_;   // what on_tile last sent
+    bool tile_dirty_ = false;
     uint64_t tile_hidden_until_ = 0;
-    int frames_ = 0;          // drawn so far
-    int launch_frame_ = -1;   // the launch waits for this frame: the first without the tile
+    uint64_t launch_at_ms_ = 0;   // delayed launch: lets the compositor see Home without the tile
     bool tile_left_out_ = false;  // in the frame being drawn
     bool tile_closing_ = false;   // left out for the shrink back (not opening)
     bool tile_interrupted_ = false;  // user moved focus/scrolled during closing
     bool tile_back_ = false;      // the last frame drew it again: say so
     int tile_backs_ = 0;
+    int dirty_ = 3;               // frames to render even when springs are settled
+    bool needs_render_ = true;
 
     Menu tile_menu_;  // Move, Hide
     Menu settings_;
