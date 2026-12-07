@@ -44,6 +44,7 @@ Item {
 
     property Item home: null      // Home's surface
     property var tile: null       // its lgtvLaunch, parsed
+    property var pendingTile      // lgtvLaunch updates deferred while card is animating
     property int launches: -1     // tile.n when last read: a new n is a new launch
     property string front: ""     // the last app to open that isn't Home
     property string opening: ""   // the app the tile is zooming into
@@ -160,7 +161,19 @@ Item {
         var value = home && home.windowProperties ? home.windowProperties.lgtvTileBack : undefined;
         if (value === tileBackSeen) return;
         tileBackSeen = value;
-        if (closing && card.visible) {
+        if (!closing || !card.visible) return;
+        if (String(value).indexOf("cut:") === 0) {
+            // The user moved focus or scrolled while closing, and Home has
+            // drawn the tile again: hand over immediately without jumping.
+            appear.stop();
+            landWait.stop();
+            if (Math.abs(t) < 0.08) {
+                watching = true;
+                cutTimer.restart();
+            } else if (!land.running) {
+                land.start();
+            }
+        } else {
             watching = true;
             landWait.restart();
         }
@@ -174,8 +187,14 @@ Item {
         } catch (e) {
             console.warn("[lgtv-tweaks] transitions: bad lgtvLaunch: " + json);
         }
+        var isNew = parsed && parsed.n !== launches;
+        if (card.visible && !isNew) {
+            pendingTile = parsed;
+            return;
+        }
+        pendingTile = undefined;
         tile = parsed;
-        if (!parsed || parsed.n === launches) return;
+        if (!isNew) return;
         launches = parsed.n;
         if (launch && views.fullscreen.currentItem === home) open(parsed.id);
     }
@@ -306,6 +325,7 @@ Item {
         shrink.stop();
         appear.stop();
         landWait.stop();
+        cutTimer.stop();
         land.stop();
         openTimeout.stop();
         watchdog.stop();
@@ -316,6 +336,10 @@ Item {
         homeShot.visible = false;
         homeShot.live = false;
         useSnapshot = false;
+        if (pendingTile !== undefined) {
+            tile = pendingTile;
+            pendingTile = undefined;
+        }
         letGo.restart();
     }
 
@@ -369,7 +393,7 @@ Item {
             shrink.stop();
             // Home draws the tile again soon and says so (tileBack()); the
             // card goes in that frame. Without word from it, it fades.
-            landWait.start();
+            if (!land.running && !cutTimer.running) landWait.start();
         }
     }
     NumberAnimation {
@@ -402,6 +426,13 @@ Item {
         interval: 400
         // No word from Home, or its tile never seen: fade.
         onTriggered: land.start()
+    }
+    // Ends an interrupted close right after Home's tile frame lands, before
+    // scrolling moves the tile away from the probe pixel.
+    Timer {
+        id: cutTimer
+        interval: 65
+        onTriggered: root.reset()
     }
     NumberAnimation {
         id: appear

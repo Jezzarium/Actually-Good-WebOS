@@ -149,6 +149,7 @@ private:
     // The launched app's tile isn't drawn while tv/Transitions.qml draws it,
     // zooming out of it or shrinking back into it.
     void hide_tile(uint64_t ms);
+    void interrupt_tile_close();
     bool tile_hidden(int index) const;
 
     // The Control Center: what Home publishes for it and asks of it.
@@ -203,6 +204,8 @@ private:
     int frames_ = 0;          // drawn so far
     int launch_frame_ = -1;   // the launch waits for this frame: the first without the tile
     bool tile_left_out_ = false;  // in the frame being drawn
+    bool tile_closing_ = false;   // left out for the shrink back (not opening)
+    bool tile_interrupted_ = false;  // user moved focus/scrolled during closing
     bool tile_back_ = false;      // the last frame drew it again: say so
     int tile_backs_ = 0;
 

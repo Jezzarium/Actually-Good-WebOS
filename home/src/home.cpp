@@ -390,6 +390,7 @@ void Home::move_focus(int row, int col, int dx, int dy, bool scroll) {
         }
         return;
     }
+    if (row != row_ || col != col_) interrupt_tile_close();
     if (row != kPill) {
         // The new tile settles in from the side focus came from.
         Tile &t = tiles_[tile_index(row, col)];
@@ -503,6 +504,8 @@ void Home::activate() {
         // keeps its picture of Home under the zoom up to date until then.
         launched_ = tiles_[tile_index(row_, col_)].app.id;
         launches_++;
+        tile_closing_ = false;
+        tile_interrupted_ = false;
         hide_tile(kTileOpening);
         publish_tile();
         launch_frame_ = frames_ + kLaunchDelayFrames;
@@ -634,6 +637,7 @@ void Home::wheel(int steps) {
         if (std::abs(stops[i] - scroll_.target) < std::abs(stops[nearest] - scroll_.target)) nearest = i;
     }
     int next = std::clamp(nearest - steps, 0, int(stops.size()) - 1);
+    if (stops[next] != scroll_.target) interrupt_tile_close();
     scroll_.target = stops[next];
     grid_.target = next > 0 ? 1 : 0;
     rehover_ = pointer_;
@@ -812,10 +816,17 @@ void Home::update(float dt) {
     time_ += dt;
     // The frame just drawn has the tile again (after the swap: the compositor
     // sees that frame before this).
-    if (tile_back_ && on_tile_back) on_tile_back(std::to_string(++tile_backs_));
+    if (tile_back_ && on_tile_back) {
+        std::string msg = (tile_interrupted_ ? "cut:" : "") + std::to_string(++tile_backs_);
+        tile_interrupted_ = false;
+        on_tile_back(msg);
+    }
     tile_back_ = false;
     bool left_out = !launched_.empty() && shell::now_ms() < tile_hidden_until_;
-    if (tile_left_out_ && !left_out) tile_back_ = true;
+    if (tile_left_out_ && !left_out) {
+        tile_back_ = true;
+        tile_closing_ = false;
+    }
     tile_left_out_ = left_out;
     icons_.upload_ready();
 
@@ -885,7 +896,11 @@ void Home::focus_gained() {
     // (settings-key writes Home's id a moment later), and the compositor is
     // shrinking it into the tile.
     front();
-    if (!launched_.empty() && foreground_id_ == launched_) hide_tile(kTileClosing);
+    if (!launched_.empty() && foreground_id_ == launched_) {
+        tile_closing_ = true;
+        tile_interrupted_ = false;
+        hide_tile(kTileClosing);
+    }
 }
 
 void Home::focus_lost() {
@@ -897,6 +912,13 @@ void Home::focus_lost() {
 void Home::hide_tile(uint64_t ms) {
     tile_hidden_until_ = shell::now_ms() + ms;
     tile_left_out_ = true;  // from the next frame, not the next update
+}
+
+void Home::interrupt_tile_close() {
+    if (!tile_closing_) return;
+    tile_closing_ = false;
+    tile_hidden_until_ = 0;
+    tile_interrupted_ = true;
 }
 
 bool Home::tile_hidden(int index) const { return tile_left_out_ && tiles_[index].app.id == launched_; }
