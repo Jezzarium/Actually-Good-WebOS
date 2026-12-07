@@ -103,6 +103,7 @@ private:
         std::string shape;                   // what the cells depend on; rebuilt when it changes
     };
 
+    static void destroy_page(Page &page);
     void build(Page &page);
     void rebuild(Page &page);  // keeps focus and its springs
     std::string shape_of(const Page &page) const;

@@ -83,7 +83,7 @@ int main(int argc, char **argv) {
     SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
     SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0 || TTF_Init() != 0 ||
-        !(IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG) & IMG_INIT_JPG)) {
+        (IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG) & (IMG_INIT_JPG | IMG_INIT_PNG)) != (IMG_INIT_JPG | IMG_INIT_PNG)) {
         LOG("init: %s", SDL_GetError());
         return 1;
     }
@@ -128,27 +128,46 @@ int main(int argc, char **argv) {
     // and every icon. The live list replaces it once the app manager answers.
     Luna luna;
     std::vector<App> shown;
+    // 0 in flight, 1 mounted, 2 timed out (in flight), 3 failed (retry periodically)
+    auto mounts = std::make_shared<int>(1);
+    uint64_t next_mount_retry = 0;
+    std::function<void()> try_jail_mounts;
     if (luna.connect(kAppId)) {
         const std::string data = kDataDir;
         // The jail mounts last until reboot, so usually the last run made
         // them; the folder's contents only show through the mount.
         struct stat st;
         // After a reboot, wait for them (briefly) so the layout can be read.
-        auto mounts = std::make_shared<int>(0);  // 0 waiting, 1 done, 2 gave up waiting
-        if (stat((data + "/wallpapers").c_str(), &st) == 0) {
-            *mounts = 1;
-        } else {
+        *mounts = 0;
+        try_jail_mounts = [&luna, mounts, &home, &shown, data, &next_mount_retry]() {
             json_object *exec = json_object_new_object();
             json_object_object_add(exec, "command", json_object_new_string(kJailMounts));
             luna.call("luna://org.webosbrew.hbchannel.service/exec", json_object_to_json_string(exec),
-                      [mounts, &home, data](json_object *reply) {
-                          if (!get_bool(reply, "returnValue")) {
+                      [mounts, &home, &shown, data, &next_mount_retry](json_object *reply) {
+                          struct stat st;
+                          bool ok = get_bool(reply, "returnValue") && stat((data + "/wallpapers").c_str(), &st) == 0;
+                          if (!ok) {
                               LOG("home: jail mounts: %s", json_object_to_json_string(reply));
+                              *mounts = 3;
+                              next_mount_retry = shell::now_ms() + 5000;
+                              return;
                           }
-                          if (*mounts == 2) home.set_layout_path(data + "/layout.json");
+                          bool late = *mounts == 2 || *mounts == 3;
                           *mounts = 1;
+                          if (late) {
+                              home.set_layout_path(data + "/layout.json");
+                              if (shown.empty()) {
+                                  shown = load_apps(data + "/apps.json");
+                                  if (!shown.empty()) home.set_apps(shown);
+                              }
+                          }
                       });
             json_object_put(exec);
+        };
+        if (stat((data + "/wallpapers").c_str(), &st) == 0) {
+            *mounts = 1;
+        } else {
+            try_jail_mounts();
             for (Uint32 start = SDL_GetTicks(); !*mounts && SDL_GetTicks() - start < kMountTimeoutMs;) {
                 luna.pump();
                 SDL_Delay(5);
@@ -222,6 +241,10 @@ int main(int argc, char **argv) {
     bool first_frame = true;
     for (bool running = true; running;) {
         luna.pump();
+        if (*mounts == 3 && try_jail_mounts && shell::now_ms() >= next_mount_retry) {
+            *mounts = 2;
+            try_jail_mounts();
+        }
         for (SDL_Event e; SDL_PollEvent(&e);) {
             if (e.type == SDL_QUIT) running = false;
             if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
@@ -245,6 +268,7 @@ int main(int argc, char **argv) {
                 else home.key_up(key);
             }
             if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) home.focus_gained();
+            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) home.focus_lost();
             if (e.type == SDL_MOUSEMOTION) home.pointer_move(float(e.motion.x), float(e.motion.y));
             if ((e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) && e.button.button == SDL_BUTTON_LEFT) {
                 home.pointer_move(float(e.button.x), float(e.button.y));

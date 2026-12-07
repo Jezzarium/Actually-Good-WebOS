@@ -23,8 +23,9 @@ bool Pill::refresh_clock() {
     std::time_t now = std::time(nullptr);
     std::tm local;
     localtime_r(&now, &local);
-    if (local.tm_min == minute_) return false;
-    minute_ = local.tm_min;
+    int minute_of_day = local.tm_hour * 60 + local.tm_min;
+    if (minute_of_day == minute_) return false;
+    minute_ = minute_of_day;
     char text[16];
     std::strftime(text, sizeof text, "%-I:%M %p", &local);
     destroy(clock_);

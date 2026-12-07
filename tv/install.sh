@@ -61,6 +61,8 @@ for app in "home $HOME_ID" "control $CONTROL_ID"; do
     set -- $app
     pkg=$(ipk "$1" "$2")
     step "installing $(basename "$pkg")"
+    # Close any resident copy first so the updated binary runs after install.
+    luna luna://com.webos.applicationManager/closeByAppId "{\"id\":\"$2\"}" >/dev/null || true
     # dev/install only starts the install; follow its status until it's done,
     # and keep the package until then.
     tv "P=/tmp/$2.ipk L=/tmp/$2.install.log
@@ -109,11 +111,29 @@ cur=$(luna luna://com.webos.service.config/getConfigs "{\"configNames\":[\"$NAME
 new=$(printf '%s' "$cur" | python3 -I -c '
 import json, sys
 name, app = sys.argv[1:]
-apps = json.load(sys.stdin)["configs"][name]
+data = json.load(sys.stdin)
+apps = data.get("configs", {}).get(name)
+if not isinstance(apps, list):
+    sys.exit("unexpected getConfigs reply for " + name)
 if app not in apps:
     print(json.dumps({"configs": {name: apps + [app]}}, separators=(",", ":")))
 ' "$NAME" "$HOME_ID")
 if [ -n "$new" ]; then luna luna://com.webos.service.config/setConfigs "$new"; else echo already; fi
+
+# Drop existing key filter entries so settings-key re-inserts them and
+# surface-manager reloads updated settingskey.js / transitions.js / Transitions.qml.
+KF=com.webos.surfacemanager.keyFilters
+kf_cur=$(luna luna://com.webos.service.config/getConfigs "{\"configNames\":[\"$KF\"]}")
+kf_stripped=$(printf '%s' "$kf_cur" | python3 -I -c '
+import json, sys
+name = sys.argv[1]
+items = json.load(sys.stdin).get("configs", {}).get(name)
+if isinstance(items, list):
+    kept = [e for e in items if e.get("handler") not in ("handleQuickSettingsKey", "handleTransitionKeys")]
+    if len(kept) != len(items):
+        print(json.dumps({"configs": {name: kept}}, separators=(",", ":")))
+' "$KF")
+[ -n "$kf_stripped" ] && luna luna://com.webos.service.config/setConfigs "$kf_stripped" >/dev/null
 
 step "starting the boot scripts"
 # Stop a copy already running (with its children: its luna-send subscription and

@@ -88,6 +88,8 @@ bool inside(Rect r, float x, float y) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
 
+uint64_t since(uint64_t now, uint64_t then) { return now >= then ? now - then : 0; }
+
 // When the foreground file was last written; zero if it isn't there.
 long long foreground_written() {
     struct stat st;
@@ -146,9 +148,14 @@ std::vector<std::string> Home::wallpaper_names() const {
         if (!d) continue;
         while (dirent *e = readdir(d)) {
             std::string name = e->d_name;
-            std::string ext = name.size() > 4 ? name.substr(name.size() - 4) : "";
-            for (char &c : ext) c = char(std::tolower(c));
-            if (ext == ".jpg" || ext == "jpeg" || ext == ".png") names.insert(name);
+            if (name.empty() || name[0] == '.') continue;
+            size_t dot = name.rfind('.');
+            if (dot == std::string::npos) continue;
+            std::string ext = name.substr(dot);
+            for (char &c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (ext != ".jpg" && ext != ".jpeg" && ext != ".png") continue;
+            struct stat st;
+            if (stat((dir + "/" + name).c_str(), &st) == 0 && S_ISREG(st.st_mode)) names.insert(name);
         }
         closedir(d);
     }
@@ -272,8 +279,10 @@ void Home::save_layout() {
 }
 
 void Home::rebuild_tiles() {
+    bool on_pill = row_ == kPill && !tiles_.empty();
+    int pill_col = col_;
     std::string focused;
-    if (row_ != kPill && !tiles_.empty()) focused = tiles_[tile_index(row_, col_)].app.id;
+    if (!on_pill && !tiles_.empty()) focused = tiles_[tile_index(row_, col_)].app.id;
 
     // Keep tiles that stay, with their textures and positions, so they slide.
     std::map<std::string, Tile> old;
@@ -311,21 +320,27 @@ void Home::rebuild_tiles() {
 
     if (tiles_.empty()) {
         moving_ = false;
-        move_focus(kPill, 0, 0, 0);
+        move_focus(kPill, on_pill ? pill_col : 0, 0, 0);
         return;
     }
     int row = 0, col = 0;
-    for (int i = 0; i < int(tiles_.size()); i++) {
-        if (tiles_[i].app.id == focused) index_to_slot(i, &row, &col);
+    if (on_pill) {
+        row = kPill;
+        col = pill_col;
+    } else {
+        for (int i = 0; i < int(tiles_.size()); i++) {
+            if (tiles_[i].app.id == focused) index_to_slot(i, &row, &col);
+        }
     }
     row_ = col_ = -2;  // force a fresh focus, not a bump
-    move_focus(row, col, 0, 0);
+    move_focus(row, col, 0, 0, !on_pill);
     for (Tile &t : tiles_) t.focus.snap(t.focus.target);
 }
 
 int Home::dock_count() const { return std::min<int>(kCols, int(tiles_.size())); }
 
 int Home::row_count() const {
+    if (tiles_.empty()) return 0;
     int grid = int(tiles_.size()) - dock_count();
     return 1 + (grid + kCols - 1) / kCols;
 }
@@ -445,9 +460,12 @@ void Home::press(SDL_Keycode key) {
             if (tile_menu_.focus == 0) {
                 moving_ = true;
                 wiggle_.target = 1;
-            } else if (row_ != kPill) {
-                layout_.hidden.push_back(tiles_[tile_index(row_, col_)].app.id);
-                tiles_.erase(tiles_.begin() + tile_index(row_, col_));
+            } else if (row_ != kPill && !tiles_.empty()) {
+                int idx = tile_index(row_, col_);
+                layout_.hidden.push_back(tiles_[idx].app.id);
+                destroy(tiles_[idx].name);
+                destroy(tiles_[idx].label);
+                tiles_.erase(tiles_.begin() + idx);
                 save_layout();
                 rebuild_tiles();
             }
@@ -592,8 +610,8 @@ void Home::pointer_up() {
     // A click.
     for (Menu *m : {&settings_, &tile_menu_}) {
         if (!m->open) continue;
-        if (inside(m->rect, px_, py_)) press(SDLK_RETURN);
-        else m->hide();
+        if (!inside(m->rect, px_, py_)) m->hide();
+        else if (menu_hit(*m, px_, py_) >= 0) press(SDLK_RETURN);
         return;
     }
     if (moving_) return press(SDLK_RETURN);  // drop
@@ -649,11 +667,16 @@ Home::MenuResult Home::menu_key(Menu &m, SDL_Keycode key) {
     }
 }
 
-void Home::menu_pointer(Menu &m, float x, float y) {
-    if (!inside(m.rect, x, y)) return;
+int Home::menu_hit(const Menu &m, float x, float y) const {
+    if (!inside(m.rect, x, y)) return -1;
     float header = m.title.id ? kMenuTitleH : 0;
     int i = int(std::floor((y - m.rect.y - header - kMenuPad) / kMenuRowH));
-    if (i >= 0 && i < int(m.rows.size()) && i != m.focus) {
+    return i >= 0 && i < int(m.rows.size()) ? i : -1;
+}
+
+void Home::menu_pointer(Menu &m, float x, float y) {
+    int i = menu_hit(m, x, y);
+    if (i >= 0 && i != m.focus) {
         m.focus = i;
         m.highlight.target = float(i);
     }
@@ -711,7 +734,9 @@ void Home::request(shell::Request r) {
     publish();
     // It picks the request up within a frame or two; if it isn't running,
     // launching it starts it, and it reads the request as it starts.
-    if (shell::now_ms() - shared_.control().alive_ms > kControlAlive && on_launch) on_launch(kControlCenter, "");
+    uint64_t alive = shared_.control().alive_ms;
+    uint64_t now = shell::now_ms();
+    if ((!alive || since(now, alive) > kControlAlive) && on_launch) on_launch(kControlCenter, "");
 }
 
 void Home::launch_app(const std::string &app_id) {
@@ -762,8 +787,8 @@ void Home::watch_control() {
     }
     // Keep it loaded: it draws the pill.
     uint64_t now = shell::now_ms();
-    if (shared_.is_open() && now - c.alive_ms > kControlAlive && now - preloaded_ms_ > kPreloadInterval &&
-        published_.front && on_launch) {
+    if (shared_.is_open() && (!c.alive_ms || since(now, c.alive_ms) > kControlAlive) &&
+        (!preloaded_ms_ || since(now, preloaded_ms_) > kPreloadInterval) && published_.front && on_launch) {
         LOG("home: the Control Center isn't running; loading it");
         preloaded_ms_ = now;
         // A launch reaching a copy that is running after all must not open it.
@@ -849,17 +874,24 @@ void Home::update(float dt) {
     publish();
     if (launch_frame_ >= 0 && frames_ >= launch_frame_) {
         launch_frame_ = -1;
-        launch_app(launched_);
+        if (!launched_.empty()) launch_app(launched_);
     }
     publish_tile();
 }
 
 void Home::focus_gained() {
+    holding_ = false;
     // Back from the app last opened from a tile: the file still names it
     // (settings-key writes Home's id a moment later), and the compositor is
     // shrinking it into the tile.
     front();
     if (!launched_.empty() && foreground_id_ == launched_) hide_tile(kTileClosing);
+}
+
+void Home::focus_lost() {
+    holding_ = false;
+    held_long_ = false;
+    hold_time_ = 0;
 }
 
 void Home::hide_tile(uint64_t ms) {
@@ -912,7 +944,10 @@ void Home::publish_tile() {
     for (int i = 0; i < int(tiles_.size()); i++) {
         if (tiles_[i].app.id == launched_) json = tile_json(i);
     }
-    if (json.empty()) launched_.clear();  // hidden or uninstalled
+    if (json.empty()) {
+        launched_.clear();  // hidden or uninstalled
+        launch_frame_ = -1;
+    }
     if (json == tile_sent_) return;
     tile_sent_ = json;
     on_tile(json);

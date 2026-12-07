@@ -9,6 +9,7 @@
 # 10 per second at 1920x1080; ffmpeg turns them into a GIF here. Only the UI
 # layer is captured: video playing behind it comes out black.
 set -e
+HOST=${LGTV_HOST:-lgtv}
 out=demo.gif width=960 secs=8 gap=0.6
 while getopts o:w:t:g: opt; do
     case $opt in
@@ -38,7 +39,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # Capture until the stop file appears, then report the frame count and elapsed time.
-ssh lgtv "rm -rf /tmp/rec; mkdir /tmp/rec
+ssh "$HOST" "rm -rf /tmp/rec; mkdir /tmp/rec
 ( read s _ </proc/uptime; i=0
   while [ ! -e /tmp/rec/stop ]; do
       i=\$((i+1))
@@ -46,10 +47,10 @@ ssh lgtv "rm -rf /tmp/rec; mkdir /tmp/rec
   done
   read e _ </proc/uptime; echo \$s \$e >/tmp/rec/time ) &
 sleep 0.5; $acts sleep 1; touch /tmp/rec/stop; wait"
-ssh lgtv 'cd /tmp/rec && tar cf - time *.jpg && rm -rf /tmp/rec' | tar xf - -C "$tmp"
+ssh "$HOST" 'cd /tmp/rec && tar cf - time *.jpg && rm -rf /tmp/rec' | tar xf - -C "$tmp"
 
 n=$(ls "$tmp"/*.jpg | wc -l)
-fps=$(awk -v n="$n" '{ printf "%.2f", n / ($2 - $1) }' "$tmp/time")
+fps=$(awk -v n="$n" '{ dt = $2 - $1; printf "%.2f", dt > 0 ? n / dt : 10 }' "$tmp/time")
 echo "$n frames at $fps fps" >&2
 
 ffmpeg -loglevel error -y -framerate "$fps" -i "$tmp/%04d.jpg" \

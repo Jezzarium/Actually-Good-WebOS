@@ -36,10 +36,11 @@ without() {
     printf '%s' "$cur" | python3 -I -c '
 import json, sys
 name, drop = sys.argv[1:]
-items = json.load(sys.stdin)["configs"][name]
-kept = [e for e in items if not eval(drop)]
-if len(kept) != len(items):
-    print(json.dumps({"configs": {name: kept}}, separators=(",", ":")))
+items = json.load(sys.stdin).get("configs", {}).get(name)
+if isinstance(items, list):
+    kept = [e for e in items if not eval(drop)]
+    if len(kept) != len(items):
+        print(json.dumps({"configs": {name: kept}}, separators=(",", ":")))
 ' "$1" "$2"
 }
 

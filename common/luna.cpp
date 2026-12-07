@@ -18,7 +18,8 @@ struct Pending {
 bool on_message(LSHandle *, LSMessage *msg, void *ctx) {
     auto *pending = static_cast<Pending *>(ctx);
     if (pending->reply) {
-        json_object *obj = json_tokener_parse(LSMessageGetPayload(msg));
+        const char *payload = LSMessageGetPayload(msg);
+        json_object *obj = payload ? json_tokener_parse(payload) : nullptr;
         if (obj) {
             pending->reply(obj);
             json_object_put(obj);
@@ -53,6 +54,9 @@ bool Luna::connect(const char *app_id) {
     }
     if (!LSGmainContextAttach(sh, g_main_context_default(), &err)) {
         report("attach", err);
+        LSErrorInit(&err);
+        LSUnregister(sh, &err);
+        LSErrorFree(&err);
         return false;
     }
     handle_ = sh;

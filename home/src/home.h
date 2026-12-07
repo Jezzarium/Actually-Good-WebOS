@@ -44,6 +44,7 @@ public:
     void wheel(int steps);  // positive: up
     void pointer_hidden();  // LG hides the pointer after a while or on a key
     void focus_gained();    // the window has the remote again: back in front, or an overlay closed
+    void focus_lost();      // another app or overlay took the remote: cancel any held press
     void options();         // Play/Pause: the focused tile's menu, like a long press
     void update(float dt);
     void render(Painter &p);
@@ -127,6 +128,7 @@ private:
 
     // Menus.
     MenuResult menu_key(Menu &m, SDL_Keycode key);
+    int menu_hit(const Menu &m, float x, float y) const;
     void menu_pointer(Menu &m, float x, float y);
     void draw_menu(Painter &p, Menu &m, float x, float y, float width, float alpha);
 

@@ -7,6 +7,7 @@
 
 #include "tv.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -43,7 +44,7 @@ private:
 
     Tv &tv_;
     bool active_ = false, searching_ = false, polling_ = false;
-    unsigned next_poll_ = 0, search_until_ = 0;
+    uint64_t next_poll_ = 0, search_until_ = 0;
     std::vector<BtDevice> devices_;
     std::vector<std::string> busy_;
 };

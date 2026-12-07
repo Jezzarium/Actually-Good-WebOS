@@ -35,7 +35,7 @@ insert_handler() {
     cur=$(luna-send -n 1 luna://com.webos.service.config/getConfigs \
         "{\"configNames\":[\"$NAME\"]}" </dev/null 2>/dev/null)
     case "$cur" in *'{"handler":"handleHotkeys"'*) ;; *) return 1 ;; esac
-    list=$(printf '%s' "$cur" | sed -n "s/.*\"$NAME\":\(\[.*\]\).*/\1/p")
+    list=$(printf '%s' "$cur" | sed -n "s/.*\"$NAME\":\(\[[^]]*\]\).*/\1/p")
     new=$list
     case "$new" in
         *handleQuickSettingsKey*) ;;

@@ -29,7 +29,7 @@ GetClass get_class;
 Marshal marshal;
 
 bool load_wayland() {
-    if (marshal) return true;
+    if (get_class && marshal) return true;
     void *lib = dlopen("libwayland-client.so.0", RTLD_NOW);
     if (!lib) return false;
     get_class = reinterpret_cast<GetClass>(dlsym(lib, "wl_proxy_get_class"));
