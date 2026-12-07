@@ -8,9 +8,12 @@
 #include <ctime>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <cstdio>
 
 namespace shell {
 
@@ -42,10 +45,14 @@ T read_half(const Half<T> &h) {
 
 template <typename T>
 void write_half(Half<T> &h, const T &value) {
-    __atomic_store_n(&h.seq, h.seq + 1, __ATOMIC_RELAXED);
+    // Always transition to odd before copying and even after, so a writer that
+    // died mid-update cannot leave the sequence parity permanently inverted.
+    uint32_t s = __atomic_load_n(&h.seq, __ATOMIC_RELAXED);
+    uint32_t odd = (s & 1) ? s : s + 1;
+    __atomic_store_n(&h.seq, odd, __ATOMIC_RELAXED);
     std::atomic_thread_fence(std::memory_order_release);
     std::memcpy(static_cast<void *>(&h.data), &value, sizeof value);
-    __atomic_store_n(&h.seq, h.seq + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&h.seq, odd + 1, __ATOMIC_RELEASE);
 }
 
 }  // namespace
@@ -70,15 +77,41 @@ bool State::open() {
     if (map_) return true;
     // The apps run as different users. /tmp is sticky and the TV protects
     // regular files there (fs.protected_regular), so O_CREAT on the other
-    // app's file fails: open an existing one without it.
+    // app's file fails: open an existing one without it. When creating, publish
+    // via a chmodded temp file + link() so the other app never sees a 0-byte or
+    // mode-restricted file.
     int fd = ::open(kPath, O_RDWR | O_CLOEXEC);
     bool created = false;
     if (fd < 0 && errno == ENOENT) {
-        fd = ::open(kPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-        if (fd >= 0) {
-            created = true;
-            fchmod(fd, 0666);  // past the umask: the other app writes it too
-        } else if (errno == EEXIST) {
+        char tmp[128];
+        std::snprintf(tmp, sizeof tmp, "%s.%ld", kPath, long(getpid()));
+        int tmpfd = ::open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (tmpfd >= 0) {
+            fchmod(tmpfd, 0666);  // past the umask: the other app writes it too
+            File init{};
+            init.magic = kMagic;
+            init.version = kVersion;
+            ssize_t wrote = write(tmpfd, &init, sizeof init);
+            if (wrote == ssize_t(sizeof init) && link(tmp, kPath) == 0) {
+                unlink(tmp);
+                fd = tmpfd;
+            } else {
+                int link_err = errno;
+                unlink(tmp);
+                close(tmpfd);
+                if (link_err == EEXIST) {
+                    fd = ::open(kPath, O_RDWR | O_CLOEXEC);
+                } else {
+                    fd = ::open(kPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+                    if (fd >= 0) {
+                        created = true;
+                        fchmod(fd, 0666);
+                    } else if (errno == EEXIST) {
+                        fd = ::open(kPath, O_RDWR | O_CLOEXEC);
+                    }
+                }
+            }
+        } else {
             fd = ::open(kPath, O_RDWR | O_CLOEXEC);
         }
     }
@@ -86,16 +119,19 @@ bool State::open() {
         LOG("shell state: %s: %s", kPath, std::strerror(errno));
         return false;
     }
+    flock(fd, LOCK_EX);
     struct stat st;
     if (fstat(fd, &st) != 0 || (st.st_size < off_t(sizeof(File)) && ftruncate(fd, sizeof(File)) != 0)) {
         LOG("shell state: %s: can't size it: %s", kPath, std::strerror(errno));
+        flock(fd, LOCK_UN);
         close(fd);
         return false;
     }
     void *p = mmap(nullptr, sizeof(File), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
     if (p == MAP_FAILED) {
         LOG("shell state: mmap: %s", std::strerror(errno));
+        flock(fd, LOCK_UN);
+        close(fd);
         return false;
     }
     map_ = static_cast<File *>(p);
@@ -106,6 +142,8 @@ bool State::open() {
         map_->version = kVersion;
         __atomic_store_n(&map_->magic, kMagic, __ATOMIC_RELEASE);
     }
+    flock(fd, LOCK_UN);
+    close(fd);
     return true;
 }
 

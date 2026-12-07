@@ -7,6 +7,7 @@
 # Keys go through com.webos.service.networkinput/sendSpecialKey (the path LG's
 # phone remote uses): a virtual keyboard isn't picked up by surface-manager.
 set -e
+HOST=${LGTV_HOST:-lgtv}
 cap=
 if [ "$1" = -c ]; then cap=$2; shift 2; fi
 cmds=
@@ -16,6 +17,6 @@ done
 if [ -n "$cap" ]; then
     cmds="$cmds sleep 0.4; luna-send -n 1 luna://com.webos.surfacemanager/captureCompositorOutput '{\"output\":\"/tmp/cap.png\",\"format\":\"PNG\"}' </dev/null >/dev/null"
 fi
-ssh lgtv "$cmds"
-[ -n "$cap" ] && scp -q lgtv:/tmp/cap.png "$cap"
+ssh "$HOST" "$cmds"
+[ -n "$cap" ] && scp -q "$HOST:/tmp/cap.png" "$cap"
 exit 0

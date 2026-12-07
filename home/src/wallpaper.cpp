@@ -108,6 +108,10 @@ std::vector<uint8_t> load_image(const std::string &path, int w, int h) {
         int cw = int(w / scale), ch = int(h / scale);
         SDL_Rect src{(rgba->w - cw) / 2, (rgba->h - ch) / 2, cw, ch};
         SDL_Surface *fit = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
+        if (!fit) {
+            SDL_FreeSurface(rgba);
+            return {};
+        }
         SDL_BlitScaled(rgba, &src, fit, nullptr);
         SDL_FreeSurface(rgba);
         rgba = fit;

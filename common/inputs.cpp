@@ -18,7 +18,8 @@ std::vector<Input> inputs_from_status(json_object *reply) {
         for (char &c : input.port) {
             if (c == '_') c = ' ';
         }
-        input.label = get_string(dev, "label", input.port);
+        input.label = get_string(dev, "label");
+        if (input.label.empty()) input.label = input.port;
         input.connected = get_bool(dev, "connected");
         inputs.push_back(std::move(input));
     }

@@ -1,8 +1,7 @@
 #include "tv.h"
 
 #include "log.h"
-
-#include <SDL.h>
+#include "shell_state.h"
 
 #include <algorithm>
 #include <cctype>
@@ -21,9 +20,9 @@ const std::string kExec = "luna://org.webosbrew.hbchannel.service/exec";
 // numbers. /tmp is the TV's own (the jail shares it), so it lasts until reboot.
 const char *kCache = "/tmp/lgtv-control-cache.json";
 
-constexpr unsigned kWriteInterval = 120;  // ms
+constexpr uint64_t kWriteInterval = 120;  // ms
 // A value read back this soon after a local change is stale; don't apply it.
-constexpr unsigned kTouchGuard = 1500;
+constexpr uint64_t kTouchGuard = 1500;
 
 // "cinema_zoom" -> "Cinema zoom", "mediumHigh" -> "Medium high"
 std::string humanize(const std::string &v) {
@@ -185,14 +184,26 @@ bool succeeded(json_object *reply) {
     return get_bool(reply, "returnValue", true) || json_object_object_get_ex(reply, "settings", &settings);
 }
 
+bool is_permission_error(const std::string &err) {
+    std::string lower = err;
+    for (char &c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return lower.find("denied") != std::string::npos || lower.find("permission") != std::string::npos ||
+           lower.find("not allowed") != std::string::npos || lower.find("not permitted") != std::string::npos;
+}
+
 std::string value_text(json_object *v, bool *numeric) {
+    if (!v) {
+        *numeric = false;
+        return "";
+    }
     *numeric = json_object_is_type(v, json_type_int) || json_object_is_type(v, json_type_double);
     if (json_object_is_type(v, json_type_double)) {
         char buf[32];
         std::snprintf(buf, sizeof buf, "%g", json_object_get_double(v));
         return buf;
     }
-    return json_object_get_string(v);
+    const char *str = json_object_get_string(v);
+    return str ? str : "";
 }
 
 }  // namespace
@@ -301,10 +312,14 @@ void Tv::call(const std::string &uri, const std::string &payload, Luna::Reply ok
               std::function<void(const std::string &)> fail) {
     bool via_exec = exec_first_.count(uri) > 0;
     auto retry = [this, uri, payload, ok, fail, via_exec](const std::string &first_error) {
-        auto learned = [this, uri, ok, via_exec](json_object *reply) {
-            if (via_exec) exec_first_.erase(uri);
-            else exec_first_.insert(uri);
-            cache_due_ = SDL_GetTicks() + 1000;
+        auto learned = [this, uri, ok, via_exec, first_error](json_object *reply) {
+            if (via_exec) {
+                exec_first_.erase(uri);
+                cache_due_ = shell::now_ms() + 1000;
+            } else if (is_permission_error(first_error)) {
+                exec_first_.insert(uri);
+                cache_due_ = shell::now_ms() + 1000;
+            }
             if (ok) ok(reply);
         };
         auto give_up = [fail, first_error](const std::string &) {
@@ -322,18 +337,19 @@ void Tv::call(const std::string &uri, const std::string &payload, Luna::Reply ok
 void Tv::received(const std::string &id, Setting changes, bool has_value) {
     Setting &s = state_[id];
     // Unless the user changed it moments ago.
-    bool fresh = SDL_GetTicks() - touched_[id] >= kTouchGuard || !touched_[id];
+    auto it = touched_.find(id);
+    bool fresh = it == touched_.end() || shell::now_ms() - it->second >= kTouchGuard;
     if (has_value && fresh) {
         s.value = changes.value;
         s.numeric = changes.numeric;
+        if (id == "sleepTimer") s.remain = changes.remain;
     }
     s.missing = changes.missing;
-    if (id == "sleepTimer") s.remain = changes.remain;
     patch(id);
 }
 
 void Tv::patch(const std::string &id) {
-    if (!cache_due_) cache_due_ = SDL_GetTicks() + 800;
+    if (!cache_due_) cache_due_ = shell::now_ms() + 800;
     if (changed) changed(id);
 }
 
@@ -393,7 +409,7 @@ void Tv::load(const std::vector<std::string> &ids) {
         // The per-model, per-signal lists that description.json only has in raw form.
         call(kSettings + "getSystemSettingDesc", payload, [this, ids_in_cat](json_object *r) {
             json_object *results;
-            if (!json_object_object_get_ex(r, "results", &results)) return;
+            if (!json_object_object_get_ex(r, "results", &results) || !json_object_is_type(results, json_type_array)) return;
             for (size_t i = 0; i < json_object_array_length(results); i++) {
                 json_object *d = json_object_array_get_idx(results, i);
                 std::string key = get_string(d, "key");
@@ -415,13 +431,15 @@ void Tv::load(const std::vector<std::string> &ids) {
                             if (json_object_object_get_ex(range, "max", &v)) s.max = json_object_get_double(v);
                             if (json_object_object_get_ex(range, "interval", &v)) s.step = json_object_get_double(v);
                             if (s.step <= 0) s.step = 1;
-                        } else if (json_object_object_get_ex(values, "arrayExt", &array)) {
+                        } else if (json_object_object_get_ex(values, "arrayExt", &array) &&
+                                   json_object_is_type(array, json_type_array)) {
                             std::vector<std::string> offered;
                             for (size_t j = 0; j < json_object_array_length(array); j++) {
                                 json_object *o = json_object_array_get_idx(array, j), *v;
                                 if (get_bool(o, "active", true) && get_bool(o, "visible", true) &&
-                                    json_object_object_get_ex(o, "value", &v)) {
-                                    offered.push_back(json_object_get_string(v));
+                                    json_object_object_get_ex(o, "value", &v) && v) {
+                                    const char *str = json_object_get_string(v);
+                                    if (str) offered.push_back(str);
                                 }
                             }
                             // `only` narrows the list and sets its order.
@@ -453,6 +471,10 @@ void Tv::reload_group(const std::string &cat) {
 
 void Tv::save(const std::string &id, const std::string &value, std::function<void(bool)> done) {
     const Item *it = item(id);
+    if (!it) {
+        done(false);
+        return;
+    }
     auto fail = [this, it, done](const std::string &err) {
         if (error) error("Couldn't change " + it->label + ": " + err);
         done(false);
@@ -482,8 +504,8 @@ void Tv::save(const std::string &id, const std::string &value, std::function<voi
 void Tv::pump(const std::string &id) {
     Writer &w = writers_[id];
     if (w.busy || !w.queued) return;
-    unsigned now = SDL_GetTicks();
-    if (now - w.last_sent < kWriteInterval) return;  // update() tries again next frame
+    uint64_t now = shell::now_ms();
+    if (w.last_sent && now - w.last_sent < kWriteInterval) return;  // update() tries again next frame
     std::string value = w.latest;
     w.queued = false;
     w.busy = true;
@@ -494,7 +516,7 @@ void Tv::pump(const std::string &id) {
         if (!ok) {
             touched_.erase(id);
             load({id});
-        } else if (it->kind != Kind::kRange) {
+        } else if (it && it->kind != Kind::kRange) {
             reload_group(it->cat);
         }
         pump(id);
@@ -502,7 +524,7 @@ void Tv::pump(const std::string &id) {
 }
 
 void Tv::set(const std::string &id, const std::string &value) {
-    touched_[id] = SDL_GetTicks();
+    touched_[id] = shell::now_ms();
     state_[id].value = value;
     patch(id);
     Writer &w = writers_[id];
@@ -523,7 +545,7 @@ void Tv::update() {
     for (auto &entry : writers_) {
         if (entry.second.queued) pump(entry.first);
     }
-    if (cache_due_ && SDL_GetTicks() >= cache_due_) {
+    if (cache_due_ && shell::now_ms() >= cache_due_) {
         cache_due_ = 0;
         save_cache();
     }
@@ -556,9 +578,9 @@ void Tv::load_cache() {
     json_object *root = json_object_from_file(kCache);
     if (!root) return;
     json_object *values, *routes;
-    if (json_object_object_get_ex(root, "values", &values)) {
+    if (json_object_object_get_ex(root, "values", &values) && json_object_is_type(values, json_type_object)) {
         json_object_object_foreach(values, id, v) {
-            if (!item(id)) continue;
+            if (!item(id) || !v || !json_object_is_type(v, json_type_object)) continue;
             Setting &s = state_[id];
             s.value = get_string(v, "value");
             s.numeric = get_bool(v, "numeric");
@@ -568,18 +590,23 @@ void Tv::load_cache() {
             if (json_object_object_get_ex(v, "min", &n)) s.min = json_object_get_double(n);
             if (json_object_object_get_ex(v, "max", &n)) s.max = json_object_get_double(n);
             if (json_object_object_get_ex(v, "step", &n)) s.step = json_object_get_double(n);
+            if (s.step <= 0) s.step = 1;
             json_object *options;
-            if (json_object_object_get_ex(v, "options", &options)) {
+            if (json_object_object_get_ex(v, "options", &options) && json_object_is_type(options, json_type_array)) {
                 for (size_t i = 0; i < json_object_array_length(options); i++) {
-                    s.options.push_back(json_object_get_string(json_object_array_get_idx(options, i)));
+                    if (const char *str = json_object_get_string(json_object_array_get_idx(options, i))) {
+                        s.options.push_back(str);
+                    }
                 }
             }
         }
     }
-    if (json_object_object_get_ex(root, "execFirst", &routes)) {
+    if (json_object_object_get_ex(root, "execFirst", &routes) && json_object_is_type(routes, json_type_array)) {
         exec_first_.clear();
         for (size_t i = 0; i < json_object_array_length(routes); i++) {
-            exec_first_.insert(json_object_get_string(json_object_array_get_idx(routes, i)));
+            if (const char *str = json_object_get_string(json_object_array_get_idx(routes, i))) {
+                exec_first_.insert(str);
+            }
         }
     }
     json_object_put(root);

@@ -1,21 +1,21 @@
 #include "bluetooth.h"
 
 #include "log.h"
-
-#include <SDL.h>
+#include "shell_state.h"
 
 #include <algorithm>
 
 namespace {
 
 const std::string kBt = "luna://com.webos.service.bluetooth2/";
-constexpr unsigned kPollInterval = 1500;  // ms
-constexpr unsigned kSearchTime = 20000;   // the adapter's own discovery timeout is about as long
+constexpr uint64_t kPollInterval = 1500;  // ms
+constexpr uint64_t kSearchTime = 20000;   // the adapter's own discovery timeout is about as long
 
 // Audio devices: an A2DP sink, or the "audio/video" major device class.
 bool is_audio(json_object *device) {
     json_object *classes, *cod;
-    if (json_object_object_get_ex(device, "serviceClasses", &classes)) {
+    if (json_object_object_get_ex(device, "serviceClasses", &classes) &&
+        json_object_is_type(classes, json_type_array)) {
         for (size_t i = 0; i < json_object_array_length(classes); i++) {
             if (get_string(json_object_array_get_idx(classes, i), "mnemonic") == "A2DP-sink") return true;
         }
@@ -37,7 +37,7 @@ void Bluetooth::set_active(bool active) {
 }
 
 void Bluetooth::update() {
-    unsigned now = SDL_GetTicks();
+    uint64_t now = shell::now_ms();
     if (searching_ && now >= search_until_) search(false);
     if (active_ && !polling_ && now >= next_poll_) poll();
 }
@@ -46,18 +46,20 @@ void Bluetooth::poll() {
     polling_ = true;
     tv_.exec(kBt + "device/getStatus", "{}", [this](json_object *reply) {
         polling_ = false;
-        next_poll_ = SDL_GetTicks() + kPollInterval;
+        next_poll_ = shell::now_ms() + kPollInterval;
         json_object *list;
-        if (!json_object_object_get_ex(reply, "devices", &list)) return;
+        if (!json_object_object_get_ex(reply, "devices", &list) || !json_object_is_type(list, json_type_array)) return;
         std::vector<BtDevice> paired, found;
         for (size_t i = 0; i < json_object_array_length(list); i++) {
             json_object *d = json_object_array_get_idx(list, i), *profiles;
             if (!is_audio(d)) continue;
             BtDevice dev;
             dev.address = get_string(d, "address");
-            dev.name = get_string(d, "name", dev.address);
+            dev.name = get_string(d, "name");
+            if (dev.name.empty()) dev.name = dev.address;
             dev.paired = get_bool(d, "paired");
             dev.connected = json_object_object_get_ex(d, "connectedProfiles", &profiles) &&
+                            json_object_is_type(profiles, json_type_array) &&
                             json_object_array_length(profiles) > 0;
             if (dev.name.empty() || dev.address.empty()) continue;
             (dev.paired ? paired : found).push_back(dev);
@@ -75,14 +77,14 @@ void Bluetooth::poll() {
         if (changed) changed();
     }, [this](const std::string &err) {
         polling_ = false;
-        next_poll_ = SDL_GetTicks() + kPollInterval;
+        next_poll_ = shell::now_ms() + kPollInterval;
         LOG("bluetooth: getStatus: %s", err.c_str());
     });
 }
 
 void Bluetooth::search(bool on) {
     searching_ = on;
-    search_until_ = SDL_GetTicks() + kSearchTime;
+    search_until_ = shell::now_ms() + kSearchTime;
     tv_.exec(kBt + (on ? "adapter/startDiscovery" : "adapter/cancelDiscovery"), "{}", nullptr,
              [](const std::string &err) { LOG("bluetooth: discovery: %s", err.c_str()); });
     next_poll_ = 0;
@@ -127,8 +129,10 @@ void Bluetooth::connect(const BtDevice &device) {
 }
 
 void Bluetooth::disconnect(const BtDevice &device) {
+    if (busy(device.address)) return;
     std::string address = device.address;
     busy_.push_back(address);
+    if (changed) changed();
     tv_.exec(kBt + "a2dp/disconnect", address_payload(address), [this, address](json_object *) {
         tv_.set("soundOutput", "tv_speaker");
         done(address);
@@ -139,7 +143,10 @@ void Bluetooth::disconnect(const BtDevice &device) {
 }
 
 void Bluetooth::forget(const BtDevice &device) {
+    if (busy(device.address)) return;
     std::string address = device.address;
+    busy_.push_back(address);
+    if (changed) changed();
     tv_.exec(kBt + "adapter/unpair", address_payload(address), [this, address](json_object *) { done(address); },
              [this, address](const std::string &err) {
                  if (tv_.error) tv_.error("Couldn't forget the device: " + err);

@@ -44,6 +44,7 @@ Item {
 
     property Item home: null      // Home's surface
     property var tile: null       // its lgtvLaunch, parsed
+    property var pendingTile      // lgtvLaunch updates deferred while card is animating
     property int launches: -1     // tile.n when last read: a new n is a new launch
     property string front: ""     // the last app to open that isn't Home
     property string opening: ""   // the app the tile is zooming into
@@ -160,7 +161,19 @@ Item {
         var value = home && home.windowProperties ? home.windowProperties.lgtvTileBack : undefined;
         if (value === tileBackSeen) return;
         tileBackSeen = value;
-        if (closing && card.visible) {
+        if (!closing || !card.visible) return;
+        if (String(value).indexOf("cut:") === 0) {
+            // The user moved focus or scrolled while closing, and Home has
+            // drawn the tile again: hand over immediately without jumping.
+            appear.stop();
+            landWait.stop();
+            if (Math.abs(t) < 0.08) {
+                watching = true;
+                cutTimer.restart();
+            } else if (!land.running) {
+                land.start();
+            }
+        } else {
             watching = true;
             landWait.restart();
         }
@@ -174,8 +187,14 @@ Item {
         } catch (e) {
             console.warn("[lgtv-tweaks] transitions: bad lgtvLaunch: " + json);
         }
+        var isNew = parsed && parsed.n !== launches;
+        if (card.visible && !isNew) {
+            pendingTile = parsed;
+            return;
+        }
+        pendingTile = undefined;
         tile = parsed;
-        if (!parsed || parsed.n === launches) return;
+        if (!isNew) return;
         launches = parsed.n;
         if (launch && views.fullscreen.currentItem === home) open(parsed.id);
     }
@@ -206,11 +225,18 @@ Item {
     function leaving() {
         if (released) return;
         var item = views.fullscreen.currentItem;
-        if (!item || !tile || item.appId !== tile.id || playingVideo(item)) return;
+        if (!item || !tile || item.appId !== tile.id) return;
+        if (playingVideo(item)) {
+            snapped = 0;
+            snappedApp = "";
+            snapshotExpire.stop();
+            return;
+        }
         snapshot.sourceItem = views.fullscreen;
         snapshot.scheduleUpdate();  // drawn into its texture with the next frame
         snapped = Date.now();
         snappedApp = item.appId;
+        snapshotExpire.restart();
     }
 
     // Whether LG has a video window for the app: it is on its own plane, and
@@ -219,6 +245,7 @@ Item {
         for (var p = item.parent; p; p = p.parent) {
             if (p.foregroundVideoWindowMgr === undefined) continue;
             var videos = p.foregroundVideoWindowMgr.getForegroundVideoWindow();
+            if (!videos) return false;
             for (var i = 0; i < videos.length; i++) {
                 if (videos[i].appId === item.appId) return true;
             }
@@ -244,6 +271,7 @@ Item {
         homeShot.visible = true;
         closing = false;
         elapsed = 0;
+        lastClock = 0;
         card.opacity = 1;
         card.visible = true;
         expand.start();
@@ -272,12 +300,14 @@ Item {
         useSnapshot = snappedApp === appId && Date.now() - snapped < 1500;
         snapped = 0;
         snappedApp = "";
+        snapshotExpire.stop();
         if (!onScreen(tile)) {
             reset();
             return;
         }
         closing = true;
         elapsed = 0;
+        lastClock = 0;
         card.visible = true;
         // The tile's art, unlike the picture, isn't what was on screen: it
         // fades in as it starts to shrink.
@@ -295,6 +325,7 @@ Item {
         shrink.stop();
         appear.stop();
         landWait.stop();
+        cutTimer.stop();
         land.stop();
         openTimeout.stop();
         watchdog.stop();
@@ -305,7 +336,22 @@ Item {
         homeShot.visible = false;
         homeShot.live = false;
         useSnapshot = false;
+        if (pendingTile !== undefined) {
+            tile = pendingTile;
+            pendingTile = undefined;
+        }
         letGo.restart();
+    }
+
+    // Releases an unused snapshot taken on Back/OK inside an app once it expires.
+    Timer {
+        id: snapshotExpire
+        interval: 1600
+        onTriggered: {
+            root.snapped = 0;
+            root.snappedApp = "";
+            if (!card.visible) snapshot.sourceItem = null;
+        }
     }
 
     // Lets go of LG's app view once the snapshots are no longer shown, a few
@@ -347,7 +393,7 @@ Item {
             shrink.stop();
             // Home draws the tile again soon and says so (tileBack()); the
             // card goes in that frame. Without word from it, it fades.
-            landWait.start();
+            if (!land.running && !cutTimer.running) landWait.start();
         }
     }
     NumberAnimation {
@@ -380,6 +426,13 @@ Item {
         interval: 400
         // No word from Home, or its tile never seen: fade.
         onTriggered: land.start()
+    }
+    // Ends an interrupted close right after Home's tile frame lands, before
+    // scrolling moves the tile away from the probe pixel.
+    Timer {
+        id: cutTimer
+        interval: 65
+        onTriggered: root.reset()
     }
     NumberAnimation {
         id: appear
@@ -598,11 +651,13 @@ Item {
                 highp vec2 p = qt_TexCoord0 * cardSize;
                 lowp float inside = clamp(0.5 - box(p - cardSize * 0.5, cardSize * 0.5, radius), 0.0, 1.0);
                 lowp vec4 c = mix(topColor, bottomColor, qt_TexCoord0.y);
-                highp vec2 ip = (p - iconRect.xy) / iconRect.zw;
-                if (iconShown > 0.0 && ip.x >= 0.0 && ip.y >= 0.0 && ip.x <= 1.0 && ip.y <= 1.0) {
-                    lowp float a = clamp(0.5 - box(p - iconRect.xy - iconRect.zw * 0.5, iconRect.zw * 0.5, iconRadius), 0.0, 1.0);
-                    lowp vec4 i = texture2D(iconTexture, ip) * a * iconShown;
-                    c = i + c * (1.0 - i.a);
+                if (iconShown > 0.0 && iconRect.z > 0.0 && iconRect.w > 0.0) {
+                    highp vec2 ip = (p - iconRect.xy) / iconRect.zw;
+                    if (ip.x >= 0.0 && ip.y >= 0.0 && ip.x <= 1.0 && ip.y <= 1.0) {
+                        lowp float a = clamp(0.5 - box(p - iconRect.xy - iconRect.zw * 0.5, iconRect.zw * 0.5, iconRadius), 0.0, 1.0);
+                        lowp vec4 i = texture2D(iconTexture, ip) * a * iconShown;
+                        c = i + c * (1.0 - i.a);
+                    }
                 }
                 // common/gfx.cpp's shine, over tile and icon alike.
                 highp vec2 sp = (qt_TexCoord0 - shine.xy) * vec2(1.0, cardSize.y / cardSize.x * 1.6);

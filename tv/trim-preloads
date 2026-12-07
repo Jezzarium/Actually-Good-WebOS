@@ -18,16 +18,24 @@ preloaded() {
     ps -eo pid,args | grep -F "\"reason\":\"preload\"" | grep -F "/applications/$1/" | awk '{print $1}'
 }
 
+is_foreground() {
+    case "$(luna luna://com.webos.applicationManager/getForegroundAppInfo '{}')" in
+        *"\"appId\":\"$1\""*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 trim_once() {
-    fg=$(luna luna://com.webos.applicationManager/getForegroundAppInfo '{}')
     for app in $APPS; do
         luna luna://com.webos.service.preloadmanager/setPreloadPolicy \
             "{\"application\":{\"id\":\"$app\",\"isEnabled\":false}}" >/dev/null
         # Close copies that were preloaded, unless on screen.
-        case "$fg" in *"\"appId\":\"$app\""*) continue ;; esac
+        is_foreground "$app" && continue
         [ -n "$(preloaded "$app")" ] || continue
         luna luna://com.webos.applicationManager/closeByAppId "{\"id\":\"$app\"}" >/dev/null
         sleep 2
+        # Re-check foreground in case the user opened the app during the sleep.
+        is_foreground "$app" && continue
         # Some apps (the voice app) ignore closeByAppId; SAM does not respawn them.
         for pid in $(preloaded "$app"); do kill "$pid"; done
     done
@@ -51,7 +59,10 @@ trim() {
             case "$line" in *'"processing"'*) continue ;; esac
             state=$(echo "$line" | sed -n 's/.*"state": *"\([^"]*\)".*/\1/p')
             [ -n "$state" ] || continue
-            [ "$state" = Active ] && [ "$prev" != Active ] && trim
+            # A wake: back to Active from standby/suspend (not from screensaver or screen-off).
+            if [ "$state" = Active ] && [ "$prev" != Active ] && [ "$prev" != "Screen Saver" ] && [ "$prev" != "Screen Off" ]; then
+                trim
+            fi
             prev=$state
         done
         sleep 5

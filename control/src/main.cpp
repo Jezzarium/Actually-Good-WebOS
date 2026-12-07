@@ -76,11 +76,29 @@ std::string assets_dir() {
     return dir;
 }
 
-bool preload_relaunch(const shell::HomeState &home) {
+uint64_t since(uint64_t now, uint64_t then) { return now >= then ? now - then : 0; }
+
+long long mtime_ns(const char *path) {
     struct stat st;
+    return stat(path, &st) == 0 ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : 0;
+}
+
+bool preload_relaunch(const shell::HomeState &home, long long &consumed_marker, uint64_t &consumed_preload_ms) {
+    struct stat st;
+    if (stat(kPreloadMarker, &st) == 0) {
+        long long mtime = st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        std::time_t wall = std::time(nullptr);
+        if (mtime != consumed_marker && wall >= st.st_mtime && uint64_t(wall - st.st_mtime) * 1000 <= kPreloadAge) {
+            consumed_marker = mtime;
+            return true;
+        }
+    }
     uint64_t now = shell::now_ms();
-    if (stat(kPreloadMarker, &st) == 0 && uint64_t(std::time(nullptr) - st.st_mtime) * 1000 <= kPreloadAge) return true;
-    return home.preload_ms && now - home.preload_ms <= kPreloadAge;
+    if (home.preload_ms && home.preload_ms != consumed_preload_ms && since(now, home.preload_ms) <= kPreloadAge) {
+        consumed_preload_ms = home.preload_ms;
+        return true;
+    }
+    return false;
 }
 
 // The foreground app, from kForeground.
@@ -221,6 +239,10 @@ int main(int argc, char **argv) {
     me.pointer_button = -1;
     uint32_t handled_request = home.request_seq;
     uint64_t handled_at = 0, backdrop_checked = 0;
+    // If this process itself was cold-started by a preload, consume that marker
+    // so a real Settings key press right after isn't mistaken for the preload.
+    long long consumed_marker = start_hidden ? mtime_ns(kPreloadMarker) : 0;
+    uint64_t consumed_preload_ms = start_hidden ? home.preload_ms : 0;
     Foreground fg;
     fg.update();
 
@@ -231,7 +253,7 @@ int main(int argc, char **argv) {
     bool over_home = false;   // opened over Home: its glass and its gear
     std::string opened_over;  // the foreground app when it opened
 
-    auto home_alive = [&]() { return shell::now_ms() - home.alive_ms < kHomeAlive; };
+    auto home_alive = [&]() { return home.alive_ms && since(shell::now_ms(), home.alive_ms) < kHomeAlive; };
     // Home in front and drawing: its pill is shown.
     auto home_front = [&]() { return fg.home() && home.front && home_alive(); };
     auto root_button = [&]() { return panel.root() == Panel::Root::kInputs ? Pill::kInputs : Pill::kControl; };
@@ -247,7 +269,7 @@ int main(int argc, char **argv) {
         bool was_open = panel.is_open();
         if (!was_open) {
             over_home = fg.home();
-            opened_over = fg.id;
+            opened_over = over_home ? std::string(kHome) : fg.id;
             // From where Home's pill focus was, so it doesn't jump.
             for (int i = 0; i < Pill::kButtons; i++) pill_focus[i].snap(home_front() ? home.pill_focus[i] : 0);
         }
@@ -295,10 +317,11 @@ int main(int argc, char **argv) {
 
     // Shown at start: Home's request that started it, or the Settings key.
     if (!start_hidden) {
-        bool requested = home.request != shell::kNoRequest && shell::now_ms() - home.request_ms < kRequestAge;
+        uint64_t now = shell::now_ms();
+        bool requested = home.request != shell::kNoRequest && home.request_ms && since(now, home.request_ms) < kRequestAge;
         if (requested) open_requested(home.request);
         else open(Panel::Root::kSettings);
-        handled_at = shell::now_ms();
+        handled_at = now;
     }
 
     // A hidden start still draws one (empty) frame, off screen.
@@ -362,7 +385,10 @@ int main(int argc, char **argv) {
                 }
                 if (!panel.active()) {
                     // Focus on the pill: Left/Right along it, Down back to the panel.
-                    if (e.type != SDL_KEYDOWN) continue;
+                    if (e.type != SDL_KEYDOWN) {
+                        panel.key_up(key);
+                        continue;
+                    }
                     int buttons = pill.gear() ? Pill::kButtons : Pill::kSettings;
                     if (key == SDLK_LEFT || key == SDLK_RIGHT) {
                         int next = pill_button + (key == SDLK_RIGHT ? 1 : -1);
@@ -387,8 +413,8 @@ int main(int argc, char **argv) {
             if (e.type == SDL_MOUSEWHEEL && e.wheel.y) panel.wheel(e.wheel.y);
         }
 
-        uint64_t now = shell::now_ms();
         home = shared.home();
+        uint64_t now = shell::now_ms();
         // Another app came to the front (the Home key, an input...). The panel
         // outlives the switch, but not over the new app: it goes at once, as
         // the compositor no longer draws it promptly.
@@ -396,15 +422,15 @@ int main(int argc, char **argv) {
         if (home.request_seq != handled_request) {
             handled_request = home.request_seq;
             handled_at = now;
-            if (home.request_ms && now - home.request_ms < kRequestAge) open_requested(home.request);
+            if (home.request_ms && since(now, home.request_ms) < kRequestAge) open_requested(home.request);
         }
         me.alive_ms = now;
         shared.set_control(me);
         if (overlay::take_relaunch()) {
             // The Settings key launches the app: open it, or close it when it
             // is already open.
-            if (preload_relaunch(home)) LOG("control: relaunch from a preload, ignored");
-            else if (now - handled_at < kRequestRelaunch) LOG("control: relaunch for Home's request, ignored");
+            if (preload_relaunch(home, consumed_marker, consumed_preload_ms)) LOG("control: relaunch from a preload, ignored");
+            else if (handled_at && since(now, handled_at) < kRequestRelaunch) LOG("control: relaunch for Home's request, ignored");
             else if (panel.is_open()) close(true);
             else open(Panel::Root::kSettings);
         }
@@ -457,7 +483,7 @@ int main(int argc, char **argv) {
         std::time_t t = std::time(nullptr);
         std::tm local;
         localtime_r(&t, &local);
-        frame.minute = local.tm_min;
+        frame.minute = local.tm_hour * 60 + local.tm_min;
 
         if (want_on_screen && !on_screen && resident) {
             lg_sdl::set_property(window, "windowPosX", "0");

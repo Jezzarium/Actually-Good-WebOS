@@ -151,12 +151,16 @@ Texture Panel::text(TTF_Font *font, const std::string &s) { return s.empty() ? T
 
 // --- Pages -----------------------------------------------------------------
 
-void Panel::build(Page &page) {
+void Panel::destroy_page(Page &page) {
     for (Cell &c : page.cells) {
         destroy(c.label);
         destroy(c.value);
     }
     destroy(page.title_tex);
+}
+
+void Panel::build(Page &page) {
+    destroy_page(page);
     page.cells.clear();
     page.grid.clear();
     page.list = page.kind != Page::kMain;
@@ -302,7 +306,7 @@ void Panel::build(Page &page) {
                 c.key = "bt:" + d.address;
                 c.icon = "headphones";
                 c.label_text = d.name;
-                c.value_text = bt_->busy(d.address) ? (d.paired ? "Connecting…" : "Pairing…")
+                c.value_text = bt_->busy(d.address) ? (d.connected ? "Disconnecting…" : d.paired ? "Connecting…" : "Pairing…")
                                : d.connected          ? "Connected"
                                : d.paired             ? "Not connected"
                                                       : "Pair";
@@ -456,6 +460,7 @@ void Panel::pop() {
         return;
     }
     if (stack_.back()->kind == Page::kBluetooth) bt_->set_active(false);
+    destroy_page(*stack_.back());
     stack_.pop_back();
     Page &page = *stack_.back();
     if (shape_of(page) != page.shape) rebuild(page);
@@ -495,6 +500,7 @@ void Panel::open(Root root, bool over_home) {
     if (over_home_) load_backdrop();
     while (stack_.size() > 1) {
         if (stack_.back()->kind == Page::kBluetooth) bt_->set_active(false);
+        destroy_page(*stack_.back());
         stack_.pop_back();
     }
     Page::Kind kind = root == Root::kInputs ? Page::kInputs : Page::kMain;
@@ -502,6 +508,7 @@ void Panel::open(Root root, bool over_home) {
         auto page = std::make_unique<Page>();
         page->kind = kind;
         build(*page);
+        destroy_page(*stack_.front());
         stack_.front() = std::move(page);
     }
     Page &first = *stack_.front();
@@ -568,7 +575,7 @@ void Panel::set_focus(int row, int col) {
     for (Cell &c : page.cells) c.focus.target = 0;
     Cell &f = page.cells[page.grid[page.row][page.col]];
     f.focus.target = 1;
-    page.highlight.target = f.rect.y;
+    page.highlight.target = f.type == Type::kHeader ? f.rect.y + page.scroll.x : f.rect.y;
 }
 
 void Panel::move_focus(int dr, int dc) {
@@ -669,6 +676,7 @@ void Panel::options() {
         if ("bt:" + d.address == cell->key && d.paired) {
             bt_->forget(d);
             show_toast("Forgetting " + d.name);
+            break;
         }
     }
 }
@@ -727,7 +735,9 @@ void Panel::pointer_click() {
     if (cell->type == Type::kSlider) {
         const Setting &s = tv_->get(cell->id);
         float fraction = std::clamp((px_ - cr.x) / cr.w, 0.f, 1.f);
-        if (!s.disabled && !s.value.empty()) tv_->set_number(cell->id, std::round(s.min + fraction * (s.max - s.min)));
+        double step = s.step > 0 ? s.step : 1;
+        double v = s.min + std::round(fraction * (s.max - s.min) / step) * step;
+        if (!s.disabled && !s.value.empty()) tv_->set_number(cell->id, v);
     } else if (cell->activate && !cell->disabled) {
         run(cell->activate);
     }
@@ -775,6 +785,7 @@ void Panel::update(float dt) {
     width_.target = width_of(*stack_.front());
     width_.step(dt, kSlideStiffness, kSlideDamping);
     page.scroll.step(dt, kFocusStiffness, kFocusDamping);
+    if (Cell *f = focused(); f && f->type == Type::kHeader) page.highlight.target = f->rect.y + page.scroll.x;
     page.highlight.step(dt, kFocusStiffness, kFocusDamping);
     for (Cell &c : page.cells) c.focus.step(dt, kFocusStiffness, kFocusDamping);
     if (toast_time_ > 0) toast_time_ -= dt;
@@ -905,20 +916,21 @@ void Panel::render(Painter &p) {
     float pa = a * (0.3f + 0.7f * s);
 
     glEnable(GL_SCISSOR_TEST);
-    glScissor(int(pr.x), int(1080 - (pr.y + pr.h)), int(pr.w), int(pr.h));
+    glScissor(int(pr.x), int(1080 - (pr.y + pr.h)), int(pr.w), std::max(0, int(pr.h)));
     // The list's highlight, over the header too (rows only pass under it).
     if (page.list && !page.grid.empty()) {
         Rect h{ox + kPad, oy + page.highlight.x - page.scroll.x, width_of(page) - 2 * kPad, kRowH};
         p.fill(h, kCellRadius, rgb(0xffffff), rgb(0xffffff), pa * std::clamp(active_.x, 0.f, 1.f));
     }
-    // Lists scroll under a fixed header; clip to the panel.
+    // Lists scroll under a fixed header; clip rows below it, and the header to the panel.
     float top = has_header(page) ? kPad + kHeaderH : 0;
-    glScissor(int(pr.x), int(1080 - (pr.y + pr.h)), int(pr.w), int(pr.h - top));
+    glScissor(int(pr.x), int(1080 - (pr.y + pr.h)), int(pr.w), std::max(0, int(pr.h - top)));
     draw_page(p, page, ox, oy, pa);
-    glDisable(GL_SCISSOR_TEST);
+    glScissor(int(pr.x), int(1080 - (pr.y + pr.h)), int(pr.w), std::max(0, int(pr.h)));
     for (Cell &c : page.cells) {
         if (c.type == Type::kHeader) draw_cell(p, page, c, ox, oy, pa);
     }
+    glDisable(GL_SCISSOR_TEST);
 
     if (toast_time_ > 0 && toast_.id) {
         float ta = std::min(1.f, toast_time_ / 0.3f) * a;

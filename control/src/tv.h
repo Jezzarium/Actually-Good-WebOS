@@ -10,6 +10,7 @@
 
 #include "luna.h"
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <set>
@@ -78,7 +79,7 @@ private:
     struct Writer {
         std::string latest;
         bool queued = false, busy = false;
-        unsigned last_sent = 0;
+        uint64_t last_sent = 0;
     };
 
     void direct(const std::string &uri, const std::string &payload, Luna::Reply ok,
@@ -93,8 +94,8 @@ private:
 
     Luna &luna_;
     std::map<std::string, Setting> state_;
-    std::map<std::string, unsigned> touched_;  // id -> SDL_GetTicks of the last local change
+    std::map<std::string, uint64_t> touched_;  // id -> shell::now_ms of the last local change
     std::map<std::string, Writer> writers_;
     std::set<std::string> exec_first_;
-    unsigned cache_due_ = 0;
+    uint64_t cache_due_ = 0;
 };
