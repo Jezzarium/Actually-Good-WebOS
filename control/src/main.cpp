@@ -327,6 +327,7 @@ int main(int argc, char **argv) {
     // A hidden start still draws one (empty) frame, off screen.
     bool premap = start_hidden;
     bool drew = true;
+    bool was_panel_drawn = false;
     Region region;
     PillFrame last_pill;
     Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter();
@@ -334,8 +335,8 @@ int main(int argc, char **argv) {
         luna.pump();
         SDL_Event e;
         // Off screen: wake for events every 50 ms. Over Home with nothing
-        // changing: every 16 ms, to see what Home publishes.
-        bool got = drew || premap ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, on_screen ? 16 : 50);
+        // changing: every 8 ms, so pill fades stay locked in step with Home.
+        bool got = drew || premap ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, on_screen ? 8 : 50);
         for (; got; got = SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) running = false;
             if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED && !panel.is_open() &&
@@ -441,12 +442,20 @@ int main(int argc, char **argv) {
         double elapsed = double(counter - last) / freq;
         last = counter;
         if (elapsed > 0.05 && panel.is_open() && drew) LOG("control: slow frame %.0f ms", elapsed * 1000);
-        // Clamp long gaps (just shown, debugger) so springs don't jump.
-        float dt = float(std::min(elapsed, 0.1));
+        // First frame after idle steps by one 60 Hz frame instead of the sleep
+        // gap; steady frames absorb minor Wayland callback jitter.
+        float dt;
+        if (!drew) dt = 1.f / 60.f;
+        else if (elapsed >= 0.011 && elapsed <= 0.022) dt = 1.f / 60.f;
+        else dt = float(std::min(elapsed, 0.05));
         panel.update(dt);
+        bool pill_animating = false;
         for (int i = 0; i < Pill::kButtons; i++) {
             pill_focus[i].target = !panel.active() && pill_button == i ? 1 : 0;
-            pill_focus[i].step(dt, kFocusStiffness, kFocusDamping);
+            if (pill_focus[i].active(0.0005f, 0.005f)) {
+                pill_animating = true;
+                pill_focus[i].step(dt, kFocusStiffness, kFocusDamping, 0.0005f, 0.005f);
+            }
         }
         if (!resident && panel.faded_out()) break;
 
@@ -480,10 +489,7 @@ int main(int argc, char **argv) {
         }
         frame.glass = fg.home() && panel.backdrop().id;
         frame.backdrop = panel.backdrop_version();
-        std::time_t t = std::time(nullptr);
-        std::tm local;
-        localtime_r(&t, &local);
-        frame.minute = local.tm_hour * 60 + local.tm_min;
+        frame.minute = pill.minute();
 
         if (want_on_screen && !on_screen && resident) {
             lg_sdl::set_property(window, "windowPosX", "0");
@@ -498,9 +504,12 @@ int main(int argc, char **argv) {
         }
 
         bool panel_drawn = !panel.faded_out();
+        bool panel_changed = panel_drawn != was_panel_drawn || (panel_drawn && panel.needs_render());
         bool leaving = on_screen && !want_on_screen;
-        drew = premap || panel_drawn || leaving || (on_screen && !frame.same(last_pill));
+        drew = premap || leaving || panel_changed || (panel_drawn && pill_animating) ||
+               (on_screen && !frame.same(last_pill));
         if (!drew) continue;
+        was_panel_drawn = panel_drawn;
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
         if (want_on_screen) {

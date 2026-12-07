@@ -86,17 +86,20 @@ bool Icons::edge_color(const std::string &path, uint32_t *color) const {
     return true;
 }
 
-void Icons::upload_ready() {
+bool Icons::upload_ready() {
+    bool uploaded = false;
     for (int i = 0; i < kUploadsPerFrame; i++) {
         Decoded d;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (done_.empty()) return;
+            if (done_.empty()) return uploaded;
             d = std::move(done_.front());
             done_.pop_front();
         }
         upload(d);
+        uploaded = true;
     }
+    return uploaded;
 }
 
 void Icons::load_now(const std::vector<std::string> &paths, int timeout_ms) {
@@ -115,7 +118,7 @@ void Icons::upload(Decoded &d) {
     if (d.rgba.empty()) {
         entry.state = State::kFailed;
     } else {
-        entry.texture = upload_rgba(d.rgba.data(), d.w, d.h);
+        entry.texture = upload_rgba(d.rgba.data(), d.w, d.h, true);
         entry.has_edge = d.has_edge;
         entry.edge = d.edge;
         entry.state = State::kReady;

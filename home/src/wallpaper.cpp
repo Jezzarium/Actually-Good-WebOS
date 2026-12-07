@@ -25,28 +25,52 @@ const Blob kBlobs[] = {
     {0.70f, 0.95f, 0.60f, 0.95f, 0.45f, 0.35f, 0.40f},
 };
 
-// Three box-blur passes per axis approximate a gaussian.
+// Three box-blur passes per axis approximate a gaussian (O(w*h) running sum).
 void box_blur(std::vector<float> &px, int w, int h, int radius) {
     std::vector<float> tmp(px.size());
     for (int pass = 0; pass < 3; pass++) {
         for (int y = 0; y < h; y++) {
+            float sum[3] = {0, 0, 0};
+            int n = 0;
+            const int hi0 = std::min(w - 1, radius);
+            for (int k = 0; k <= hi0; k++, n++) {
+                for (int c = 0; c < 3; c++) sum[c] += px[(y * w + k) * 3 + c];
+            }
             for (int x = 0; x < w; x++) {
-                float sum[3] = {0, 0, 0};
-                int n = 0;
-                for (int k = std::max(0, x - radius); k <= std::min(w - 1, x + radius); k++, n++) {
-                    for (int c = 0; c < 3; c++) sum[c] += px[(y * w + k) * 3 + c];
+                float inv = 1.f / n;
+                for (int c = 0; c < 3; c++) tmp[(y * w + x) * 3 + c] = sum[c] * inv;
+                int add_x = x + radius + 1;
+                if (add_x < w) {
+                    for (int c = 0; c < 3; c++) sum[c] += px[(y * w + add_x) * 3 + c];
+                    n++;
                 }
-                for (int c = 0; c < 3; c++) tmp[(y * w + x) * 3 + c] = sum[c] / n;
+                int rem_x = x - radius;
+                if (rem_x >= 0) {
+                    for (int c = 0; c < 3; c++) sum[c] -= px[(y * w + rem_x) * 3 + c];
+                    n--;
+                }
             }
         }
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                float sum[3] = {0, 0, 0};
-                int n = 0;
-                for (int k = std::max(0, y - radius); k <= std::min(h - 1, y + radius); k++, n++) {
-                    for (int c = 0; c < 3; c++) sum[c] += tmp[(k * w + x) * 3 + c];
+        for (int x = 0; x < w; x++) {
+            float sum[3] = {0, 0, 0};
+            int n = 0;
+            const int hi0 = std::min(h - 1, radius);
+            for (int k = 0; k <= hi0; k++, n++) {
+                for (int c = 0; c < 3; c++) sum[c] += tmp[(k * w + x) * 3 + c];
+            }
+            for (int y = 0; y < h; y++) {
+                float inv = 1.f / n;
+                for (int c = 0; c < 3; c++) px[(y * w + x) * 3 + c] = sum[c] * inv;
+                int add_y = y + radius + 1;
+                if (add_y < h) {
+                    for (int c = 0; c < 3; c++) sum[c] += tmp[(add_y * w + x) * 3 + c];
+                    n++;
                 }
-                for (int c = 0; c < 3; c++) px[(y * w + x) * 3 + c] = sum[c] / n;
+                int rem_y = y - radius;
+                if (rem_y >= 0) {
+                    for (int c = 0; c < 3; c++) sum[c] -= tmp[(rem_y * w + x) * 3 + c];
+                    n--;
+                }
             }
         }
     }

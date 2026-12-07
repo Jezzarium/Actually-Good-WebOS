@@ -17,6 +17,7 @@ public:
     void init(TTF_Font *font);
     // Renders the clock again when the minute has changed; true if it did.
     bool refresh_clock();
+    int minute() const { return minute_; }
     // Without the gear the pill is narrower; it stays right-aligned.
     void set_gear(bool shown);
     bool gear() const { return gear_; }

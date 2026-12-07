@@ -64,6 +64,7 @@ public:
 
     void update(float dt);
     void render(Painter &p);
+    bool needs_render() const { return needs_render_; }
 
     void setting_changed(const std::string &id);
     void devices_changed();
@@ -153,5 +154,7 @@ private:
     timespec backdrop_time_ = {};  // the file's mtime, to the nanosecond: Home can save twice a second
     unsigned backdrop_version_ = 0;
     bool over_home_ = false;  // Home's wallpaper glass; dark glass over any other app
-    float toast_time_ = 0;
+    uint64_t toast_until_ = 0;
+    bool dirty_ = true;
+    bool needs_render_ = true;
 };

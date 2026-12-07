@@ -53,17 +53,12 @@ Item {
     property double snapped: 0    // when the snapshot was taken (ms since the epoch); 0: none
     property string snappedApp: ""
     property bool useSnapshot: false
+    property bool homeShotShown: false
+    property bool homeShotCaptured: false
 
     // Motion as in Apple's interfaces: springs, set by a damping ratio and a
     // response (the period of the undamped spring, in seconds), as Apple
-    // describes them ("Designing Fluid Interfaces", WWDC 2018). They start
-    // softly, move fast, and take a long, gentle time to settle, where a
-    // fixed easing curve reads as mechanical. As on iOS, where the card is
-    // and how big it is have springs of their own, so it travels on a curve:
-    // closing, it shrinks first and then swoops down into its tile (landing
-    // with a hint of bounce); opening, it grows out of its tile first
-    // (covering it while Home takes it away) and then fills the screen.
-    // Responses are short, for snap.
+    // describes them ("Designing Fluid Interfaces", WWDC 2018).
     readonly property real openMoveDamping: 0.9
     readonly property real openMoveResponse: 0.4
     readonly property real openGrowDamping: 0.86
@@ -73,12 +68,22 @@ Item {
     readonly property real closeGrowDamping: 0.86
     readonly property real closeGrowResponse: 0.3
 
-    // How far a spring from rest has gone toward its target (0..1, past 1 on
-    // overshoot), after time seconds.
-    function spring(time, damping, response) {
-        var w = 2 * Math.PI / response, decay = damping * w;
+    // Precomputed spring coefficients so per-frame updates avoid repeated math.
+    property var spOpenGrow: null
+    property var spOpenMove: null
+    property var spCloseGrow: null
+    property var spCloseMove: null
+
+    function makeSpring(damping, response) {
+        var w = 2 * Math.PI / response;
+        var decay = damping * w;
         var wd = w * Math.sqrt(1 - damping * damping);
-        return 1 - Math.exp(-decay * time) * (Math.cos(wd * time) + decay / wd * Math.sin(wd * time));
+        return { decay: decay, wd: wd, ratio: decay / wd };
+    }
+    function evalSpring(time, s) {
+        var e = Math.exp(-s.decay * time);
+        var a = s.wd * time;
+        return 1 - e * (Math.cos(a) + s.ratio * Math.sin(a));
     }
     // When it is within a few pixels of the target over the screen's width.
     function settleTime(damping, response) {
@@ -89,14 +94,14 @@ Item {
     // Seconds into the open or close spring.
     property real elapsed: 0
     property bool closing: false
-    // 0: the tile where Home draws it, 1: full screen. t is the size (and
-    // what follows it: corners, icon, highlight); move is the centre.
-    readonly property real t: closing ? 1 - spring(elapsed, closeGrowDamping, closeGrowResponse)
-                                      : spring(elapsed, openGrowDamping, openGrowResponse)
-    readonly property real move: closing ? 1 - spring(elapsed, closeMoveDamping, closeMoveResponse)
-                                         : spring(elapsed, openMoveDamping, openMoveResponse)
+    property real curT: 0
+    property real curMove: 0
 
     Component.onCompleted: {
+        spOpenGrow = makeSpring(openGrowDamping, openGrowResponse);
+        spOpenMove = makeSpring(openMoveDamping, openMoveResponse);
+        spCloseGrow = makeSpring(closeGrowDamping, closeGrowResponse);
+        spCloseMove = makeSpring(closeMoveDamping, closeMoveResponse);
         for (var i = 0; i < below.length; i++) {
             if (below[i]) below[i].z = -1;
         }
@@ -133,6 +138,20 @@ Item {
             root.tileBack();
         }
     }
+    // Capture Home's tile-less frame exactly once when Home draws it after open().
+    Connections {
+        id: homeRedraws
+        target: null
+        ignoreUnknownSignals: true
+        onRedraw: root.captureHome()
+    }
+    function captureHome() {
+        if (!opening || homeShotCaptured) return;
+        homeShotCaptured = true;
+        homeRedraws.target = null;
+        homeShotFallback.stop();
+        homeShot.scheduleUpdate();
+    }
     // The opening app's next frame: it has drawn.
     Connections {
         id: redraws
@@ -153,8 +172,7 @@ Item {
     // Home draws the tile again (lgtvTileBack changed). Its frames reach the
     // screen several frames after it says so, so the card, landed on the
     // tile, keeps watching a pixel of the tile's slot in LG's app view, and
-    // card and shadow vanish in the very frame Home's tile is there
-    // (watching, below). Never two tiles, two shadows or none.
+    // card and shadow vanish in the very frame Home's tile is there.
     property var tileBackSeen
     property bool watching: false
     function tileBack() {
@@ -167,7 +185,7 @@ Item {
             // drawn the tile again: hand over immediately without jumping.
             appear.stop();
             landWait.stop();
-            if (Math.abs(t) < 0.08) {
+            if (Math.abs(curT) < 0.08) {
                 watching = true;
                 cutTimer.restart();
             } else if (!land.running) {
@@ -210,8 +228,13 @@ Item {
             return;
         }
         front = item.appId;
-        // Still Home: LG draws the app from the next frame.
-        homeShot.live = false;
+        // LG is hiding Home now: show the captured Home frame behind the zoom
+        // until the card fills the screen.
+        homeRedraws.target = null;
+        if (opening && card.visible && curT < 0.995) {
+            captureHome();
+            homeShotShown = true;
+        }
         if (item.appId === opening) {
             redraws.target = item.surface;
             drawWait.restart();
@@ -259,19 +282,84 @@ Item {
         return r && r.x > -r.w / 2 && r.y > -r.h / 2 && r.x + r.w / 2 < width && r.y + r.h / 2 < height;
     }
 
+    // Imperative per-frame update of card and shadow geometry/uniforms: avoids
+    // 20+ cascading QML property bindings firing on surface-manager's main thread.
+    function applyMotion() {
+        var r = tile;
+        if (!r) return;
+        var t = closing ? 1 - evalSpring(elapsed, spCloseGrow) : evalSpring(elapsed, spOpenGrow);
+        var mv = closing ? 1 - evalSpring(elapsed, spCloseMove) : evalSpring(elapsed, spOpenMove);
+        curT = t;
+        curMove = mv;
+
+        var rw = root.width, rh = root.height;
+        var cw = r.w + (rw - r.w) * t;
+        var ch = r.h + (rh - r.h) * t;
+        var cx = (r.x + r.w * 0.5) * (1 - mv) + (rw * 0.5) * mv - cw * 0.5;
+        var cy = (r.y + r.h * 0.5) * (1 - mv) + (rh * 0.5) * mv - ch * 0.5;
+
+        card.x = cx;
+        card.y = cy;
+        card.width = cw;
+        card.height = ch;
+        card.cardSize = Qt.size(cw, ch);
+
+        var rad = r.r * Math.max(0, 1 - t);
+        card.radius = rad;
+
+        var iconScale = 1 + 1.5 * t;
+        var iw = r.iw * iconScale;
+        var ih = r.ih * iconScale;
+        card.iconRect = Qt.rect((cw - iw) * 0.5, (ch - ih) * 0.5, iw, ih);
+        card.iconRadius = r.ir * iconScale;
+
+        var sm = useSnapshot ? Math.max(0, Math.min(1, (t - 0.01) / 0.15)) : 0;
+        card.snapMix = sm;
+        if (sm > 0) {
+            var cardAspect = cw / ch, screenAspect = rw / rh;
+            card.snapScale = cardAspect < screenAspect
+                             ? Qt.point(cardAspect / screenAspect, 1)
+                             : Qt.point(1, screenAspect / cardAspect);
+        }
+
+        var shineAmt = r.shine ? r.shine * Math.max(0, 1 - t) : 0;
+        card.shine = shineAmt > 0.001 ? Qt.vector3d(r.sx, r.sy, shineAmt) : Qt.vector3d(0, 0, 0);
+
+        // Once the card fills the screen opaquely, stop drawing homeShot behind it.
+        if (homeShotShown && cx <= 0.5 && cy <= 0.5 && cw >= rw - 1 && ch >= rh - 1 && rad <= 0.5) {
+            homeShotShown = false;
+        }
+
+        // Shadow matches Home's focused tile at rest (t = 0) and fades smoothly
+        // as the card lifts toward full screen, avoiding 2M occluded shadow pixels.
+        var str = r.shadow ? 0.55 * r.shadow * Math.max(0, 1 - t * 1.5) : 0;
+        shadow.strength = str;
+        if (str > 0.005) {
+            var b = shadow.blur;
+            shadow.x = cx - b;
+            shadow.y = cy + 16 * r.shadow - b;
+            shadow.width = cw + 2 * b;
+            shadow.height = ch + 2 * b;
+            shadow.shapeSize = Qt.size(cw, ch);
+        }
+    }
+
     function open(appId) {
         reset();
         if (!onScreen(tile)) return;
         opening = appId;
-        // Live until the app's window opens: Home leaves the tile out as it
-        // says where it is, but the compositor shows that a few frames later,
-        // and the picture must not have it.
+        // Prepare off-screen 1x1 ShaderEffectSource (live: false) and capture
+        // Home exactly once when its tile-less frame arrives on homeRedraws.
+        homeShotShown = false;
+        homeShotCaptured = false;
         homeShot.sourceItem = views.fullscreen;
-        homeShot.live = true;
         homeShot.visible = true;
+        if (home && home.surface) homeRedraws.target = home.surface;
+        homeShotFallback.restart();
         closing = false;
         elapsed = 0;
         lastClock = 0;
+        applyMotion();
         card.opacity = 1;
         card.visible = true;
         expand.start();
@@ -289,6 +377,10 @@ Item {
     function reveal() {
         if (!card.visible || fade.running) return;
         opening = "";
+        homeShotShown = false;
+        homeShotCaptured = false;
+        homeShot.visible = false;
+        homeRedraws.target = null;
         expand.stop();
         openTimeout.stop();
         drawWait.stop();
@@ -308,6 +400,7 @@ Item {
         closing = true;
         elapsed = 0;
         lastClock = 0;
+        applyMotion();
         card.visible = true;
         // The tile's art, unlike the picture, isn't what was on screen: it
         // fades in as it starts to shrink.
@@ -331,10 +424,13 @@ Item {
         watchdog.stop();
         drawWait.stop();
         redraws.target = null;
+        homeRedraws.target = null;
+        homeShotFallback.stop();
         card.visible = false;
         watching = false;
+        homeShotShown = false;
+        homeShotCaptured = false;
         homeShot.visible = false;
-        homeShot.live = false;
         useSnapshot = false;
         if (pendingTile !== undefined) {
             tile = pendingTile;
@@ -373,8 +469,8 @@ Item {
     readonly property real closeSettle: Math.max(settleTime(closeMoveDamping, closeMoveResponse),
                                                  settleTime(closeGrowDamping, closeGrowResponse))
     // A clock drives elapsed, but elapsed goes on at most a frame and a bit
-    // per frame drawn: when LG holds the compositor up switching apps (up to
-    // 200 ms, just as the zoom starts), the card waits instead of jumping.
+    // per frame drawn: when LG holds the compositor up switching apps, the
+    // card waits instead of jumping.
     property real clock: 0
     property real lastClock: 0
     onClockChanged: {
@@ -383,11 +479,14 @@ Item {
         if (dt <= 0) return;
         var settle = closing ? closeSettle : openSettle;
         elapsed = Math.min(settle, elapsed + Math.min(dt, 0.025));
+        applyMotion();
         if (elapsed < settle) return;
         if (expand.running) {
             expand.stop();
             expanded = true;
+            homeShotShown = false;
             homeShot.visible = false;
+            homeRedraws.target = null;
             if (drawn) reveal();
         } else if (shrink.running) {
             shrink.stop();
@@ -464,6 +563,13 @@ Item {
         interval: 4000
         onTriggered: root.reveal()
     }
+    // Ensures Home is captured before LG hides it even if Home's tile-less
+    // frame committed just before lgtvLaunch arrived.
+    Timer {
+        id: homeShotFallback
+        interval: 30
+        onTriggered: root.captureHome()
+    }
     // Whatever happens, the layer never stays on screen.
     Timer {
         id: watchdog
@@ -472,36 +578,30 @@ Item {
     }
 
     // Both snapshots are of LG's app view (views.fullscreen), not of the
-    // app's or Home's surface: a surface that LG takes off screen and puts
-    // back while a ShaderEffectSource holds it is never drawn again (Home
-    // came back black, until it restarted, when Home was pressed mid-zoom).
-    // The view itself never leaves the screen.
-
-    // Home as it was when the tile was chosen: LG takes Home away as soon as
-    // the app's window opens, and the tile grows over this instead.
-    // LG composes Home's window over black (Home keeps its alpha at 1).
-    Rectangle {
-        anchors.fill: parent
-        color: "black"
-        visible: homeShot.visible
-    }
+    // app's or Home's surface. Home keeps its framebuffer alpha at 1, so no
+    // black backing rectangle is needed. While Home is still on screen it sits
+    // 1x1 off-screen so scheduleUpdate() runs without overdrawing Home; once
+    // LG hides Home it expands to full screen behind the card.
     ShaderEffectSource {
         id: homeShot
-        anchors.fill: parent
+        x: root.homeShotShown ? 0 : -1
+        y: 0
+        width: root.homeShotShown ? root.width : 1
+        height: root.homeShotShown ? root.height : 1
         visible: false
         live: false
     }
 
-    // The app's picture, drawn by the card. It must be on screen to be taken
-    // when asked (at no opacity it waits until something shows it, by then
-    // Home), so it is a pixel just off screen; the texture is full size.
+    // The app's picture, drawn by the card. Must be in the scene (1x1 just off
+    // screen) so scheduleUpdate() captures on the next frame; mipmap: false
+    // avoids a 1920x1080 mipmap generation stall on Home/Back key presses.
     ShaderEffectSource {
         id: snapshot
         x: -1
         width: 1
         height: 1
         live: false
-        mipmap: true
+        mipmap: false
     }
 
     Image {
@@ -509,14 +609,12 @@ Item {
         visible: false
         asynchronous: true
         mipmap: true
-        sourceSize.height: 320
         source: root.tile && root.tile.icon ? "file://" + root.tile.icon : ""
     }
 
     // A few pixels of LG's app view at the tile's left edge, half way down
     // (clear of the corners, the icon and most of the highlight): there,
-    // Home's tile is plain tile colour. Like the snapshot, a pixel just off
-    // screen so that it is drawn.
+    // Home's tile is plain tile colour.
     ShaderEffectSource {
         id: probe
         x: -1
@@ -536,32 +634,28 @@ Item {
     ShaderEffect {
         id: shadow
         readonly property real blur: 30
-        visible: card.visible && strength > 0.001
+        visible: card.visible && strength > 0.005
         opacity: card.opacity
-        x: card.x - blur
-        y: card.y + 16 * (root.tile ? root.tile.shadow : 0) - blur
-        width: card.width + 2 * blur
-        height: card.height + 2 * blur
 
-        property size shapeSize: Qt.size(card.width, card.height)
+        property size shapeSize: Qt.size(0, 0)
         // Home keeps the unfocused tile's radius for the shadow.
         property real radius: root.tile ? root.tile.r / (1 + 0.1 * root.tile.shadow) : 0
         property real spread: blur
-        property real strength: root.tile && root.tile.shadow ? 0.55 * root.tile.shadow * Math.max(0, 1 - root.t) : 0
+        property real strength: 0
         property variant probeTexture: probe
         property color probeColor: root.probeColor
         property real watching: root.watching ? 1 : 0
 
         fragmentShader: "
             varying highp vec2 qt_TexCoord0;
-            uniform lowp float qt_Opacity;
+            uniform mediump float qt_Opacity;
             uniform highp vec2 shapeSize;
             uniform highp float radius;
             uniform highp float spread;
-            uniform lowp float strength;
+            uniform mediump float strength;
             uniform sampler2D probeTexture;
-            uniform lowp vec4 probeColor;
-            uniform lowp float watching;
+            uniform mediump vec4 probeColor;
+            uniform mediump float watching;
 
             void main() {
                 if (watching > 0.5 && all(lessThan(abs(texture2D(probeTexture, vec2(0.5)).rgb - probeColor.rgb), vec3(0.06)))) {
@@ -571,7 +665,7 @@ Item {
                 highp vec2 p = qt_TexCoord0 * (shapeSize + vec2(2.0 * spread)) - vec2(spread) - shapeSize * 0.5;
                 highp vec2 q = abs(p) - shapeSize * 0.5 + vec2(radius);
                 highp float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
-                lowp float a = 1.0 - smoothstep(-spread, spread, d);
+                mediump float a = 1.0 - smoothstep(-spread, spread, d);
                 gl_FragColor = vec4(0.0, 0.0, 0.0, a * a * strength) * qt_Opacity;
             }"
     }
@@ -581,91 +675,84 @@ Item {
     ShaderEffect {
         id: card
         visible: false
-        width: root.tile ? root.tile.w + (root.width - root.tile.w) * root.t : root.width
-        height: root.tile ? root.tile.h + (root.height - root.tile.h) * root.t : root.height
-        x: root.tile ? (root.tile.x + root.tile.w / 2) * (1 - root.move) + root.width / 2 * root.move - width / 2 : 0
-        y: root.tile ? (root.tile.y + root.tile.h / 2) * (1 - root.move) + root.height / 2 * root.move - height / 2 : 0
+        blending: radius > 0.5 || opacity < 0.999 || root.watching
 
-        // The icon grows less than the tile: 2.5 times at full screen.
-        readonly property real iconScale: 1 + 1.5 * root.t
-        readonly property real iconW: root.tile ? root.tile.iw * iconScale : 0
-        readonly property real iconH: root.tile ? root.tile.ih * iconScale : 0
-
-        property size cardSize: Qt.size(width, height)
-        property real radius: root.tile ? root.tile.r * Math.max(0, 1 - root.t) : 0
+        property size cardSize: Qt.size(root.width, root.height)
+        property real radius: 0
         property color topColor: root.tile ? root.tile.top : "black"
         property color bottomColor: root.tile ? root.tile.bottom : "black"
         property variant iconTexture: icon
-        property rect iconRect: Qt.rect((width - iconW) / 2, (height - iconH) / 2, iconW, iconH)
-        property real iconRadius: root.tile ? root.tile.ir * iconScale : 0
-        property real iconShown: icon.status === Image.Ready && iconW > 0 ? 1 : 0
+        property rect iconRect: Qt.rect(0, 0, 0, 0)
+        property real iconRadius: 0
+        property real iconShown: icon.status === Image.Ready && root.tile && root.tile.iw > 0 ? 1 : 0
         property variant snapTexture: snapshot
-        // Cropped to the card's shape rather than squeezed.
-        property point snapScale: width / height < root.width / root.height
-                                  ? Qt.point(width / height * root.height / root.width, 1)
-                                  : Qt.point(1, height / width * root.width / root.height)
-        // The picture until the last stretch, then the tile.
-        // The focused tile's highlight, as Home draws it: there as the card
-        // lands, so nothing changes when the card goes.
+        property point snapScale: Qt.point(1, 1)
         property variant probeTexture: probe
         property color probeColor: root.probeColor
         property real watching: root.watching ? 1 : 0
-        property vector3d shine: root.tile && root.tile.shine
-                                 ? Qt.vector3d(root.tile.sx, root.tile.sy, root.tile.shine * Math.max(0, 1 - root.t))
-                                 : Qt.vector3d(0, 0, 0)
-        property real snapMix: root.useSnapshot ? Math.max(0, Math.min(1, (root.t - 0.01) / 0.15)) : 0
+        property vector3d shine: Qt.vector3d(0, 0, 0)
+        property real snapMix: 0
 
         Behavior on iconShown { NumberAnimation { duration: 150 } }
 
         fragmentShader: "
             varying highp vec2 qt_TexCoord0;
-            uniform lowp float qt_Opacity;
+            uniform mediump float qt_Opacity;
             uniform highp vec2 cardSize;
             uniform highp float radius;
-            uniform lowp vec4 topColor;
-            uniform lowp vec4 bottomColor;
+            uniform mediump vec4 topColor;
+            uniform mediump vec4 bottomColor;
             uniform sampler2D iconTexture;
             uniform highp vec4 iconRect;
             uniform highp float iconRadius;
-            uniform lowp float iconShown;
+            uniform mediump float iconShown;
             uniform sampler2D snapTexture;
             uniform highp vec2 snapScale;
-            uniform lowp float snapMix;
+            uniform mediump float snapMix;
             uniform highp vec3 shine;
             uniform sampler2D probeTexture;
-            uniform lowp vec4 probeColor;
-            uniform lowp float watching;
+            uniform mediump vec4 probeColor;
+            uniform mediump float watching;
 
-            // Signed distance from p to a rounded rectangle centred on 0.
             highp float box(highp vec2 p, highp vec2 halfSize, highp float r) {
                 highp vec2 q = abs(p) - halfSize + vec2(r);
                 return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             }
 
             void main() {
-                // Home's own tile is on screen: nothing to draw.
                 if (watching > 0.5 && all(lessThan(abs(texture2D(probeTexture, vec2(0.5)).rgb - probeColor.rgb), vec3(0.06)))) {
                     gl_FragColor = vec4(0.0);
                     return;
                 }
                 highp vec2 p = qt_TexCoord0 * cardSize;
-                lowp float inside = clamp(0.5 - box(p - cardSize * 0.5, cardSize * 0.5, radius), 0.0, 1.0);
-                lowp vec4 c = mix(topColor, bottomColor, qt_TexCoord0.y);
+                mediump float inside = radius > 0.5
+                    ? clamp(0.5 - box(p - cardSize * 0.5, cardSize * 0.5, radius), 0.0, 1.0)
+                    : 1.0;
+
+                // Fast path while shrinking the full-screen snapshot: skip tile gradient,
+                // icon SDF/texture and shine exp() until crossfade starts.
+                if (snapMix >= 0.999) {
+                    mediump vec4 s = vec4(texture2D(snapTexture, 0.5 + (qt_TexCoord0 - 0.5) * snapScale).rgb, 1.0);
+                    gl_FragColor = s * inside * qt_Opacity;
+                    return;
+                }
+
+                mediump vec4 c = mix(topColor, bottomColor, qt_TexCoord0.y);
                 if (iconShown > 0.0 && iconRect.z > 0.0 && iconRect.w > 0.0) {
                     highp vec2 ip = (p - iconRect.xy) / iconRect.zw;
                     if (ip.x >= 0.0 && ip.y >= 0.0 && ip.x <= 1.0 && ip.y <= 1.0) {
-                        lowp float a = clamp(0.5 - box(p - iconRect.xy - iconRect.zw * 0.5, iconRect.zw * 0.5, iconRadius), 0.0, 1.0);
-                        lowp vec4 i = texture2D(iconTexture, ip) * a * iconShown;
+                        mediump float a = clamp(0.5 - box(p - iconRect.xy - iconRect.zw * 0.5, iconRect.zw * 0.5, iconRadius), 0.0, 1.0);
+                        mediump vec4 i = texture2D(iconTexture, ip) * a * iconShown;
                         c = i + c * (1.0 - i.a);
                     }
                 }
-                // common/gfx.cpp's shine, over tile and icon alike.
-                highp vec2 sp = (qt_TexCoord0 - shine.xy) * vec2(1.0, cardSize.y / cardSize.x * 1.6);
-                lowp float glow = exp(-dot(sp, sp) * 4.0) * shine.z;
-                c = vec4(mix(c.rgb, vec3(1.0), glow), c.a);
+                if (shine.z > 0.001) {
+                    highp vec2 sp = (qt_TexCoord0 - shine.xy) * vec2(1.0, cardSize.y / cardSize.x * 1.6);
+                    mediump float glow = exp(-dot(sp, sp) * 4.0) * shine.z;
+                    c = vec4(mix(c.rgb, vec3(1.0), glow), c.a);
+                }
                 if (snapMix > 0.0) {
-                    // Apps are opaque; where video punched through, black.
-                    lowp vec4 s = vec4(texture2D(snapTexture, 0.5 + (qt_TexCoord0 - 0.5) * snapScale).rgb, 1.0);
+                    mediump vec4 s = vec4(texture2D(snapTexture, 0.5 + (qt_TexCoord0 - 0.5) * snapScale).rgb, 1.0);
                     c = mix(c, s, snapMix);
                 }
                 gl_FragColor = c * inside * qt_Opacity;

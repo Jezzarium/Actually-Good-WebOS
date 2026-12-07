@@ -42,7 +42,7 @@ constexpr float kShineX = 0.5f, kShineY = -0.05f, kShineTravel = 0.55f;
 constexpr float kShineStrength = 0.24f;  // on the focused tile
 
 // Holding OK this long opens the tile menu.
-constexpr float kLongPress = 0.6f;
+constexpr uint64_t kLongPressMs = 600;
 // The picked-up tile's wiggle: radians either way, and how fast.
 constexpr float kWiggleAngle = 0.035f, kWiggleSpeed = 15;
 
@@ -68,7 +68,7 @@ constexpr uint64_t kLeavingTime = 3000;
 // that goes nowhere), and the shrink back, until the card is on the tile.
 // The compositor drops the card in the frame Home says the tile is back.
 constexpr uint64_t kTileOpening = 5000, kTileClosing = 700;
-constexpr int kLaunchDelayFrames = 8;
+constexpr uint64_t kLaunchDelayMs = 45;
 
 // Wallpapers: bundled in assets/wallpapers, plus any the user copies here.
 const char *kUserWallpapers = "/var/lib/lgtv-home/wallpapers";
@@ -176,6 +176,7 @@ void Home::load_wallpaper_image() {
     destroy(wallpaper_.blurred);
     wallpaper_ = load_wallpaper(wallpaper_path(layout_.wallpaper.empty() ? kDefaultWallpaper : layout_.wallpaper),
                                 w_, h_, kBackdrop);
+    mark_dirty();
 }
 
 bool Home::night_now() const {
@@ -208,6 +209,7 @@ void Home::refresh_settings() {
         destroy(settings_.rows[i].detail);
         if (!details[i].empty()) settings_.rows[i].detail = render_text(label_font_, details[i]);
     }
+    mark_dirty();
 }
 
 void Home::settings_key(SDL_Keycode key) {
@@ -270,6 +272,9 @@ void Home::load_icons_now(int timeout_ms) {
     std::vector<std::string> paths;
     for (const Tile &t : tiles_) paths.push_back(t.app.icon);
     icons_.load_now(paths, timeout_ms);
+    for (Tile &t : tiles_) t.cached = false;
+    tile_dirty_ = true;
+    mark_dirty();
 }
 
 void Home::save_layout() {
@@ -334,7 +339,12 @@ void Home::rebuild_tiles() {
     }
     row_ = col_ = -2;  // force a fresh focus, not a bump
     move_focus(row, col, 0, 0, !on_pill);
-    for (Tile &t : tiles_) t.focus.snap(t.focus.target);
+    for (Tile &t : tiles_) {
+        t.focus.snap(t.focus.target);
+        t.cached = false;
+    }
+    tile_dirty_ = true;
+    mark_dirty();
 }
 
 int Home::dock_count() const { return std::min<int>(kCols, int(tiles_.size())); }
@@ -374,6 +384,7 @@ Rect Home::tile_rect(int row, int col) const {
 void Home::set_status(const std::string &message) {
     destroy(status_);
     if (!message.empty()) status_ = render_text(pill_font_, message);
+    mark_dirty();
 }
 
 // --- Focus and keys --------------------------------------------------------
@@ -387,10 +398,13 @@ void Home::move_focus(int row, int col, int dx, int dy, bool scroll) {
             Tile &t = tiles_[tile_index(row, col)];
             t.lean_x.v += dx * 9;
             t.lean_y.v += dy * 9;
+            mark_dirty();
         }
         return;
     }
     if (row != row_ || col != col_) interrupt_tile_close();
+    mark_dirty();
+    tile_dirty_ = true;
     if (row != kPill) {
         // The new tile settles in from the side focus came from.
         Tile &t = tiles_[tile_index(row, col)];
@@ -438,7 +452,7 @@ void Home::key_down(SDL_Keycode key, bool repeat) {
         if (!repeat) {
             holding_ = true;
             held_long_ = hold_pointer_ = false;
-            hold_time_ = 0;
+            hold_start_ms_ = shell::now_ms();
         }
         return;
     }
@@ -507,8 +521,9 @@ void Home::activate() {
         tile_closing_ = false;
         tile_interrupted_ = false;
         hide_tile(kTileOpening);
+        tile_dirty_ = true;
         publish_tile();
-        launch_frame_ = frames_ + kLaunchDelayFrames;
+        launch_at_ms_ = shell::now_ms() + kLaunchDelayMs;
     }
 }
 
@@ -516,6 +531,7 @@ void Home::long_press() {
     if (row_ == kPill || moving_ || tile_menu_.open || settings_.open || tiles_.empty()) return;
     tile_menu_.focus = 0;
     tile_menu_.show();
+    mark_dirty();
 }
 
 void Home::move_key(SDL_Keycode key) {
@@ -547,6 +563,7 @@ void Home::move_key(SDL_Keycode key) {
         Tile &t = tiles_[i];
         t.lean_x.v += dx * 9;
         t.lean_y.v += dy * 9;
+        mark_dirty();
         return;
     }
     Tile t = std::move(tiles_[i]);
@@ -603,7 +620,7 @@ void Home::options() { long_press(); }
 void Home::pointer_down() {
     holding_ = hold_pointer_ = true;
     held_long_ = false;
-    hold_time_ = 0;
+    hold_start_ms_ = shell::now_ms();
 }
 
 void Home::pointer_up() {
@@ -637,7 +654,11 @@ void Home::wheel(int steps) {
         if (std::abs(stops[i] - scroll_.target) < std::abs(stops[nearest] - scroll_.target)) nearest = i;
     }
     int next = std::clamp(nearest - steps, 0, int(stops.size()) - 1);
-    if (stops[next] != scroll_.target) interrupt_tile_close();
+    if (stops[next] != scroll_.target) {
+        interrupt_tile_close();
+        tile_dirty_ = true;
+        mark_dirty();
+    }
     scroll_.target = stops[next];
     grid_.target = next > 0 ? 1 : 0;
     rehover_ = pointer_;
@@ -657,15 +678,18 @@ Home::MenuResult Home::menu_key(Menu &m, SDL_Keycode key) {
         } else {
             m.highlight.v += (key == SDLK_DOWN ? 4 : -4);  // bump at the ends
         }
+        mark_dirty();
         return MenuResult::kNone;
     }
     case SDLK_RETURN:
         m.hide();
+        mark_dirty();
         return MenuResult::kChosen;
     case SDLK_ESCAPE:
     case SDLK_AC_BACK:
     case SDLK_LEFT:
         m.hide();
+        mark_dirty();
         return MenuResult::kClosed;
     default: return MenuResult::kNone;
     }
@@ -683,6 +707,7 @@ void Home::menu_pointer(Menu &m, float x, float y) {
     if (i >= 0 && i != m.focus) {
         m.focus = i;
         m.highlight.target = float(i);
+        mark_dirty();
     }
 }
 
@@ -695,7 +720,7 @@ void Home::draw_menu(Painter &p, Menu &m, float x, float y, float width, float a
     float header = m.title.id ? kMenuTitleH : 0;
     Rect panel{x, std::round(y - 18 * (1 - a)), width, header + 2 * kMenuPad + m.rows.size() * kMenuRowH};
     m.rect = panel;
-    p.shadow(panel, kMenuRadius, 40, rgb(0x000000, 0.45f), a);
+    p.shadow(panel, kMenuRadius, 40, rgb(0x000000, 0.45f), a, a >= 0.999f);
     p.glass(panel, kMenuRadius, rgb(0x0b1016, 0.45f), a);
     if (m.title.id) {
         p.text(std::round(panel.x + kMenuPad + 26), std::round(panel.y + (header - m.title.h) / 2 + 8), m.title,
@@ -826,15 +851,19 @@ void Home::update(float dt) {
     if (tile_left_out_ && !left_out) {
         tile_back_ = true;
         tile_closing_ = false;
+        mark_dirty(2);
     }
     tile_left_out_ = left_out;
-    icons_.upload_ready();
+    if (icons_.upload_ready()) {
+        for (Tile &t : tiles_) t.cached = false;
+        tile_dirty_ = true;
+        mark_dirty();
+    }
 
     if (holding_ && !held_long_) {
-        hold_time_ += dt;
         int row, col;
         bool on_focus = !hold_pointer_ || (hit_tile(px_, py_, &row, &col) && row == row_ && col == col_);
-        if (hold_time_ >= kLongPress && on_focus) {
+        if (since(shell::now_ms(), hold_start_ms_) >= kLongPressMs && on_focus) {
             held_long_ = true;
             long_press();
         }
@@ -844,6 +873,20 @@ void Home::update(float dt) {
         pointer_move(px_, py_);
     }
 
+    bool animating = false;
+    auto step_px = [&](Spring &s, float stiff, float damp) {
+        if (s.active(0.05f, 0.5f)) {
+            animating = true;
+            s.step(dt, stiff, damp, 0.05f, 0.5f);
+        }
+    };
+    auto step_unit = [&](Spring &s, float stiff, float damp) {
+        if (s.active(0.0005f, 0.005f)) {
+            animating = true;
+            s.step(dt, stiff, damp, 0.0005f, 0.005f);
+        }
+    };
+
     for (int i = 0; i < int(tiles_.size()); i++) {
         Tile &t = tiles_[i];
         int row, col;
@@ -851,8 +894,8 @@ void Home::update(float dt) {
         Rect slot = tile_rect(row, col);
         t.x.target = slot.x;
         t.y.target = slot.y;
-        t.x.step(dt, kSlideStiffness, kSlideDamping);
-        t.y.step(dt, kSlideStiffness, kSlideDamping);
+        step_px(t.x, kSlideStiffness, kSlideDamping);
+        step_px(t.y, kSlideStiffness, kSlideDamping);
 
         // While the pointer rests on the focused tile, it leans toward it.
         float lx = 0, ly = 0;
@@ -867,27 +910,39 @@ void Home::update(float dt) {
         }
         t.lean_x.target = lx;
         t.lean_y.target = ly;
-        t.focus.step(dt, kFocusStiffness, kFocusDamping);
-        t.lean_x.step(dt, kLeanStiffness, kLeanDamping);
-        t.lean_y.step(dt, kLeanStiffness, kLeanDamping);
+        step_unit(t.focus, kFocusStiffness, kFocusDamping);
+        step_unit(t.lean_x, kLeanStiffness, kLeanDamping);
+        step_unit(t.lean_y, kLeanStiffness, kLeanDamping);
     }
-    for (Spring &s : pill_focus_) s.step(dt, kFocusStiffness, kFocusDamping);
+    for (Spring &s : pill_focus_) step_unit(s, kFocusStiffness, kFocusDamping);
     for (Menu *m : {&tile_menu_, &settings_}) {
-        m->anim.step(dt, kFocusStiffness, kFocusDamping);
-        m->highlight.step(dt, kFocusStiffness, kFocusDamping);
+        step_unit(m->anim, kFocusStiffness, kFocusDamping);
+        step_unit(m->highlight, kFocusStiffness, kFocusDamping);
     }
-    wiggle_.step(dt, kFocusStiffness, kFocusDamping);
-    night_.step(dt, kScrollStiffness * 0.3f, kScrollDamping * 0.6f);  // a slow fade
-    scroll_.step(dt, kScrollStiffness, kScrollDamping);
-    grid_.step(dt, kScrollStiffness, kScrollDamping);
-    if (pill_.refresh_clock()) night_.target = night_now() ? 1 : 0;
+    step_unit(wiggle_, kFocusStiffness, kFocusDamping);
+    if (moving_ && wiggle_.x > 0.001f) animating = true;
+    step_unit(night_, kScrollStiffness * 0.3f, kScrollDamping * 0.6f);  // a slow fade
+    step_px(scroll_, kScrollStiffness, kScrollDamping);
+    step_unit(grid_, kScrollStiffness, kScrollDamping);
+    if (pill_.refresh_clock()) {
+        float nt = night_now() ? 1.f : 0.f;
+        if (night_.target != nt) {
+            night_.target = nt;
+            mark_dirty();
+        }
+    }
     watch_control();
     publish();
-    if (launch_frame_ >= 0 && frames_ >= launch_frame_) {
-        launch_frame_ = -1;
+    if (launch_at_ms_ && shell::now_ms() >= launch_at_ms_) {
+        launch_at_ms_ = 0;
         if (!launched_.empty()) launch_app(launched_);
     }
     publish_tile();
+    // Don't burn GPU rendering when hidden behind another app (unless we still
+    // need to present the tile-less frame before launching).
+    bool allow_render = foreground_home_ || launch_at_ms_ != 0;
+    needs_render_ = allow_render && (animating || dirty_ > 0 || tile_back_);
+    if (needs_render_ && dirty_ > 0) dirty_--;
 }
 
 void Home::focus_gained() {
@@ -901,17 +956,22 @@ void Home::focus_gained() {
         tile_interrupted_ = false;
         hide_tile(kTileClosing);
     }
+    // Force foreground_home_ true until the foreground file catches up, and
+    // redraw immediately so the tile-less frame hits the compositor at once.
+    foreground_home_ = true;
+    mark_dirty(2);
 }
 
 void Home::focus_lost() {
     holding_ = false;
     held_long_ = false;
-    hold_time_ = 0;
+    hold_start_ms_ = 0;
 }
 
 void Home::hide_tile(uint64_t ms) {
     tile_hidden_until_ = shell::now_ms() + ms;
     tile_left_out_ = true;  // from the next frame, not the next update
+    mark_dirty(2);
 }
 
 void Home::interrupt_tile_close() {
@@ -919,6 +979,7 @@ void Home::interrupt_tile_close() {
     tile_closing_ = false;
     tile_hidden_until_ = 0;
     tile_interrupted_ = true;
+    mark_dirty(2);
 }
 
 bool Home::tile_hidden(int index) const { return tile_left_out_ && tiles_[index].app.id == launched_; }
@@ -961,14 +1022,15 @@ std::string Home::tile_json(int index) {
 }
 
 void Home::publish_tile() {
-    if (launched_.empty() || !on_tile) return;
+    if (!tile_dirty_ || launched_.empty() || !on_tile) return;
+    tile_dirty_ = false;
     std::string json;
     for (int i = 0; i < int(tiles_.size()); i++) {
         if (tiles_[i].app.id == launched_) json = tile_json(i);
     }
     if (json.empty()) {
         launched_.clear();  // hidden or uninstalled
-        launch_frame_ = -1;
+        launch_at_ms_ = 0;
     }
     if (json == tile_sent_) return;
     tile_sent_ = json;
@@ -997,16 +1059,18 @@ void Home::draw_tile(Painter &p, int index) {
     }
     // The shine moves with the lean and rests once the tile is still.
     float sx = kShineX + tile.lean_x.x * kShineTravel, sy = kShineY + tile.lean_y.x * kShineTravel;
-    Color top, bottom;
-    tile_colors(tile, &top, &bottom);
+    if (!tile.cached) {
+        tile.icon = icons_.get(tile.app.icon);
+        tile_colors(tile, &tile.top, &tile.bottom);
+        tile.cached = true;
+    }
     float radius = kRadius * k;
-    p.fill(s, radius, top, bottom);
+    p.fill(s, radius, tile.top, tile.bottom);
 
-    Texture icon = icons_.get(tile.app.icon);
-    if (icon.id) {
-        float ih = kIconSize * k, iw = ih * icon.w / icon.h;
+    if (tile.icon.id) {
+        float ih = kIconSize * k, iw = ih * tile.icon.w / tile.icon.h;
         Rect r_icon{s.x + (s.w - iw) / 2, s.y + (s.h - ih) / 2, iw, ih};
-        p.image(r_icon, kIconRadius * k, icon);
+        p.image(r_icon, kIconRadius * k, tile.icon);
     } else {
         Rect name{s.x + (s.w - tile.name.w * k) / 2, s.y + (s.h - tile.name.h * k) / 2, tile.name.w * k,
                   tile.name.h * k};
@@ -1016,7 +1080,7 @@ void Home::draw_tile(Painter &p, int index) {
     p.shine(s, radius, sx, sy, kShineStrength * f);
     p.set_rotation(0);
 
-    if (row >= 1) {
+    if (row >= 1 && f > 0.005f) {
         p.text(std::round(r.x + (r.w - tile.label.w) / 2), std::round(s.y + s.h + 14), tile.label,
                rgb(0xffffff, 0.95f), f);
     }
@@ -1028,23 +1092,24 @@ void Home::render(Painter &p) {
 
     float n = std::clamp(night_.x, 0.f, 1.f);
     p.set_backdrop(wallpaper_.blurred);
-    // Wallpaper, crossfading to its blurred copy and dimming in the grid, and
-    // at night.
-    p.image(screen, 0, wallpaper_.sharp);
-    p.image(screen, 0, wallpaper_.blurred, {1, 1, 1, 1}, g);
-    p.fill(screen, 0, rgb(0x050a1a, 0.45f), rgb(0x050a1a, 0.55f), n);
+    // Wallpaper: single opaque pass combining sharp/blurred crossfade, night
+    // tint and grid dimming (no blending, no redundant full-screen passes).
+    p.wallpaper(wallpaper_.sharp, wallpaper_.blurred, g,
+                rgb(0x050a1a, 0.45f), rgb(0x050a1a, 0.55f), n,
+                0.35f, 0.45f, g);
 
     // Glass dock behind the first row, dimmed with the wallpaper in the grid;
-    // smoky rather than milky at night.
+    // smoky rather than milky at night. Skipped once scrolled off screen.
     Rect first = tile_rect(0, 0), last = tile_rect(0, kCols - 1);
     Rect dock{first.x - kDockPad, first.y - kDockPad - scroll_.x, last.x + last.w - first.x + 2 * kDockPad,
               kTileH + 2 * kDockPad};
-    p.shadow(dock, 46, 40, rgb(0x000000, 0.25f));
-    Color day_glass = rgb(0xffffff, 0.12f), night_glass = rgb(0x0b1016, 0.40f);
-    Color glass{day_glass.r + (night_glass.r - day_glass.r) * n, day_glass.g + (night_glass.g - day_glass.g) * n,
-                day_glass.b + (night_glass.b - day_glass.b) * n, day_glass.a + (night_glass.a - day_glass.a) * n};
-    p.glass(dock, 46, glass);
-    p.fill(screen, 0, rgb(0x000000, 0.35f), rgb(0x000000, 0.45f), g);
+    if (dock.y + dock.h + 40 > 0 && dock.y - 40 < h_) {
+        p.shadow(dock, 46, 40, rgb(0x000000, 0.25f), 1.f, true);
+        Color day_glass = rgb(0xffffff, 0.12f), night_glass = rgb(0x0b1016, 0.40f);
+        Color glass{day_glass.r + (night_glass.r - day_glass.r) * n, day_glass.g + (night_glass.g - day_glass.g) * n,
+                    day_glass.b + (night_glass.b - day_glass.b) * n, day_glass.a + (night_glass.a - day_glass.a) * n};
+        p.glass(dock, 46, glass, 1.f, 0.35f * g, 0.45f * g);
+    }
 
     // Unfocused tiles first, so the focused one is drawn over its neighbours.
     int focused = row_ == kPill || tiles_.empty() ? -1 : tile_index(row_, col_);
@@ -1079,5 +1144,4 @@ void Home::render(Painter &p) {
     // Drops from the pill's corner, like Inputs and the Control Center.
     Rect pill = pill_.rect();
     draw_menu(p, settings_, pill.x + pill.w - kSettingsW, pill.y + pill.h + 14, kSettingsW, 1);
-    frames_++;
 }
