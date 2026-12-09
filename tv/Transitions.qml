@@ -95,7 +95,6 @@ Item {
     property real elapsed: 0
     property bool closing: false
     property real curT: 0
-    property real curMove: 0
 
     Component.onCompleted: {
         spOpenGrow = makeSpring(openGrowDamping, openGrowResponse);
@@ -290,7 +289,6 @@ Item {
         var t = closing ? 1 - evalSpring(elapsed, spCloseGrow) : evalSpring(elapsed, spOpenGrow);
         var mv = closing ? 1 - evalSpring(elapsed, spCloseMove) : evalSpring(elapsed, spOpenMove);
         curT = t;
-        curMove = mv;
 
         var rw = root.width, rh = root.height;
         var cw = r.w + (rw - r.w) * t;

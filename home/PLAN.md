@@ -65,8 +65,8 @@ and scrolling crossfades between the sharp and blurred versions, so the GPU only
 A native app (`"type": "native"`, `bin/home`) in C++, built like Moonlight: it links against the
 TV's own LG-built `libSDL2` (webOS port of 2.0.14, Wayland underneath) for the window and remote,
 and `libGLESv2` for drawing. FreeType (through SDL_ttf), SDL_image, json-c and `libluna-service2`
-also come from the TV. Everything on screen is a rounded rectangle drawn by one shader
-(`common/gfx.cpp`, shared with `control/`), filled with a gradient, a texture, frosted glass, a soft shadow or a highlight.
+also come from the TV. Everything on screen is drawn by specialized GLES2 shaders
+(`common/gfx.cpp`, shared with `control/`) for wallpaper compositing, fills, textures, frosted glass, soft shadows and highlights.
 
 - **Toolchain:** the homebrew webOS cross-compiler, buildroot-nc4
   (`arm-webos-linux-gnueabi_sdk-buildroot`, in `~/webos-toolchain`). The TV's userspace is

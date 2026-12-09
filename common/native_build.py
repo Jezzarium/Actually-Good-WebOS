@@ -74,19 +74,24 @@ def tar_gz(entries, mtime):
     return out.getvalue()
 
 
+def read_bytes(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
 def package(root, binary):
     tv_dir, assets_dir = os.path.join(root, 'tv'), os.path.join(root, 'assets')
     contents = {}  # path in app dir -> (bytes, mode)
     for name in sorted(os.listdir(tv_dir)):
-        contents[name] = (open(os.path.join(tv_dir, name), 'rb').read(), 0o644)
+        contents[name] = (read_bytes(os.path.join(tv_dir, name)), 0o644)
     info = json.loads(contents['appinfo.json'][0])
     main = info['main']
-    contents[main] = (open(binary, 'rb').read(), 0o755)
+    contents[main] = (read_bytes(binary), 0o755)
     for base, dirs, files in os.walk(assets_dir):
         dirs.sort()
         for name in sorted(files):
             path = os.path.join(base, name)
-            contents['assets/' + os.path.relpath(path, assets_dir)] = (open(path, 'rb').read(), 0o644)
+            contents['assets/' + os.path.relpath(path, assets_dir)] = (read_bytes(path), 0o644)
     mtime = int(os.path.getmtime(binary))
 
     app_id, version = info['id'], info['version']

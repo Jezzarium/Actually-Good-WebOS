@@ -2,8 +2,8 @@
 build/
 *.ipk
 
-# Throwaway preview harnesses
-preview/_*.html
+# Editor config
+.vscode/
 
 # Personal TV dumps and retired files (postal code, network logs)
 tv/local/

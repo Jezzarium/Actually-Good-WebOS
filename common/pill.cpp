@@ -10,8 +10,6 @@ namespace {
 constexpr float kRight = 1839, kTop = 64, kHeight = 64;
 constexpr float kPad = 26, kGap = 22, kInset = 6;
 
-bool inside(Rect r, float x, float y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
-
 }  // namespace
 
 void Pill::init(TTF_Font *font) {
@@ -56,7 +54,7 @@ void Pill::layout() {
 
 int Pill::hit(float x, float y) const {
     for (int i = 0; i < kButtons; i++) {
-        if (buttons_[i].w > 0 && inside(buttons_[i], x, y)) return i;
+        if (buttons_[i].w > 0 && buttons_[i].contains(x, y)) return i;
     }
     return -1;
 }
@@ -68,9 +66,7 @@ void Pill::draw(Painter &p, float alpha, const float focus[kButtons], const Text
         // Darker glass than Home's dock: the top of a photo is often bright sky or sand.
         p.glass(rect_, kHeight / 2, rgb(0x0b1016, 0.38f), alpha);
     } else {
-        // The Control Center's glass over apps: one dark colour inside a faint rim.
-        p.fill(rect_, kHeight / 2, rgb(0xffffff, 0.16f), rgb(0xffffff, 0.06f), alpha);
-        p.fill(rect_.inset(1.5f), kHeight / 2 - 1.5f, rgb(0x15191f), rgb(0x15191f), alpha);
+        p.dark_glass(rect_, kHeight / 2, alpha);
     }
     p.text(std::round(rect_.x + kPad), std::round(rect_.y + (kHeight - clock_.h) / 2), clock_, rgb(0xffffff), alpha);
 

@@ -1,13 +1,12 @@
 #include "tv.h"
 
-#include "log.h"
 #include "shell_state.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <memory>
+#include <cstring>
 
 namespace {
 
@@ -42,7 +41,7 @@ std::string humanize(const std::string &v) {
 }
 
 std::function<std::string(const std::string &)> from_map(std::map<std::string, std::string> names) {
-    return [names](const std::string &v) {
+    return [names = std::move(names)](const std::string &v) {
         auto it = names.find(v);
         return it != names.end() ? it->second : humanize(v);
     };
@@ -63,7 +62,7 @@ std::string picture_mode(const std::string &v) {
     // HDR and Dolby Vision variants: "hdrCinema", "dolbyHdrFilmMaker".
     std::string base = v;
     for (const char *prefix : {"dolbyHdr", "hdr"}) {
-        size_t n = std::string(prefix).size();
+        size_t n = std::strlen(prefix);
         if (v.size() > n && v.compare(0, n, prefix) == 0) {
             base = v.substr(n);
             base[0] = char(std::tolower(static_cast<unsigned char>(base[0])));
@@ -104,51 +103,50 @@ std::vector<Item> make_items() {
                             {"original", "Original"}, {"full_wide", "Full Wide"}, {"zoom", "Zoom"},
                             {"zoom2", "Zoom 2"}, {"cinema_zoom", "Cinema Zoom"}, {"caption_zoom", "Caption Zoom"}});
     auto tone = from_map({{"on", "On"}, {"off", "Off"}, {"HGIG", "HGIG"}});
-    auto minutes_fn = [](const std::string &v) { return minutes(v); };
 
     return {
         // "Brightness" in LG's menu on OLED is OLED Pixel Brightness, i.e.
         // `backlight`; the `brightness` key is labelled "Black Level".
-        {"backlight", "picture", "", "Brightness", "sun", Kind::kRange, nullptr, {}, {}},
-        {"pictureMode", "picture", "", "Picture mode", "picture", Kind::kChoice, picture_mode, {}, {}},
-        {"eyeComfortMode", "picture", "", "Eye comfort", "eye", Kind::kToggle, nullptr, {}, {}},
-        {"energySaving", "picture", "", "Energy saving", "leaf", Kind::kChoice, energy, {}, {}},
-        {"contrast", "picture", "", "Contrast", "", Kind::kRange, nullptr, {}, {}},
-        {"brightness", "picture", "", "Black level", "", Kind::kRange, nullptr, {}, {}},
-        {"color", "picture", "", "Color", "", Kind::kRange, nullptr, {}, {}},
-        {"sharpness", "picture", "", "Sharpness", "", Kind::kRange, nullptr, {}, {}},
-        {"colorTemperature", "picture", "", "Color temperature", "", Kind::kRange, color_temperature, {}, {}},
-        {"peakBrightness", "picture", "", "Peak brightness", "", Kind::kChoice, nullptr, {}, {}},
-        {"hdrDynamicToneMapping", "picture", "", "Dynamic tone mapping", "", Kind::kChoice, tone, {}, {}},
-        {"gamma", "picture", "", "Gamma", "", Kind::kChoice, gamma, {}, {}},
-        {"dynamicContrast", "picture", "", "Dynamic contrast", "", Kind::kChoice, nullptr, {}, {}},
-        {"superResolution", "picture", "", "Super resolution", "", Kind::kChoice, nullptr, {}, {}},
-        {"noiseReduction", "picture", "", "Noise reduction", "", Kind::kChoice, nullptr, {}, {}},
-        {"truMotionMode", "picture", "", "TruMotion", "", Kind::kChoice, trumotion, {}, {}},
-        {"realCinema", "picture", "", "Real Cinema", "", Kind::kToggle, nullptr, {}, {}},
-        {"motionEyeCare", "picture", "", "Motion eye care", "", Kind::kToggle, nullptr, {}, {}},
-        {"ai_Brightness", "aiPicture", "", "AI Brightness", "", Kind::kToggle, nullptr, {}, {}},
-        {"aspectRatio", "picture", "", "Aspect ratio", "", Kind::kChoice, aspect, {}, {}},
-        {"screenShift", "picture", "", "Screen shift", "", Kind::kToggle, nullptr, {}, {}},
-        {"logoLuminanceAdjust", "picture", "", "Logo luminance", "", Kind::kChoice, nullptr, {}, {}},
+        {"backlight", "picture", "Brightness", "sun", Kind::kRange, nullptr, {}, {}},
+        {"pictureMode", "picture", "Picture mode", "picture", Kind::kChoice, picture_mode, {}, {}},
+        {"eyeComfortMode", "picture", "Eye comfort", "eye", Kind::kToggle, nullptr, {}, {}},
+        {"energySaving", "picture", "Energy saving", "leaf", Kind::kChoice, energy, {}, {}},
+        {"contrast", "picture", "Contrast", "", Kind::kRange, nullptr, {}, {}},
+        {"brightness", "picture", "Black level", "", Kind::kRange, nullptr, {}, {}},
+        {"color", "picture", "Color", "", Kind::kRange, nullptr, {}, {}},
+        {"sharpness", "picture", "Sharpness", "", Kind::kRange, nullptr, {}, {}},
+        {"colorTemperature", "picture", "Color temperature", "", Kind::kRange, color_temperature, {}, {}},
+        {"peakBrightness", "picture", "Peak brightness", "", Kind::kChoice, nullptr, {}, {}},
+        {"hdrDynamicToneMapping", "picture", "Dynamic tone mapping", "", Kind::kChoice, tone, {}, {}},
+        {"gamma", "picture", "Gamma", "", Kind::kChoice, gamma, {}, {}},
+        {"dynamicContrast", "picture", "Dynamic contrast", "", Kind::kChoice, nullptr, {}, {}},
+        {"superResolution", "picture", "Super resolution", "", Kind::kChoice, nullptr, {}, {}},
+        {"noiseReduction", "picture", "Noise reduction", "", Kind::kChoice, nullptr, {}, {}},
+        {"truMotionMode", "picture", "TruMotion", "", Kind::kChoice, trumotion, {}, {}},
+        {"realCinema", "picture", "Real Cinema", "", Kind::kToggle, nullptr, {}, {}},
+        {"motionEyeCare", "picture", "Motion eye care", "", Kind::kToggle, nullptr, {}, {}},
+        {"ai_Brightness", "aiPicture", "AI Brightness", "", Kind::kToggle, nullptr, {}, {}},
+        {"aspectRatio", "picture", "Aspect ratio", "", Kind::kChoice, aspect, {}, {}},
+        {"screenShift", "picture", "Screen shift", "", Kind::kToggle, nullptr, {}, {}},
+        {"logoLuminanceAdjust", "picture", "Logo luminance", "", Kind::kChoice, nullptr, {}, {}},
 
-        {"soundMode", "sound", "", "Sound mode", "sound", Kind::kChoice, sound_modes, {}, {}},
+        {"soundMode", "sound", "Sound mode", "sound", Kind::kChoice, sound_modes, {}, {}},
         // The description lists every output the firmware knows. Offer the
         // main wired ones, as LG's own list does; Bluetooth has its own page.
-        {"soundOutput", "sound", "", "Sound out", "speaker", Kind::kChoice, outputs,
+        {"soundOutput", "sound", "Sound out", "speaker", Kind::kChoice, outputs,
          {"tv_speaker", "external_arc", "external_optical"}, {}},
-        {"autoVolume", "sound", "", "Auto volume", "", Kind::kToggle, nullptr, {}, {}},
+        {"autoVolume", "sound", "Auto volume", "", Kind::kToggle, nullptr, {}, {}},
 
-        {"sleepTimer", "timer", "", "Sleep timer", "moon", Kind::kChoice, minutes_fn, {}, kSleepOptions},
-        {"quickStartMode", "option", "", "Quick Start+", "", Kind::kToggle, nullptr, {}, {}},
-        {"screenSaverTimer", "option", "", "Screen saver after", "", Kind::kChoice, minutes_fn, {}, {}},
-        {"remotePointer", "general", "", "Remote pointer", "", Kind::kToggle, nullptr, {}, {}},
-        {"standByLight", "option", "", "Standby light", "", Kind::kToggle, nullptr, {}, {}},
+        {"sleepTimer", "timer", "Sleep timer", "moon", Kind::kChoice, minutes, {}, kSleepOptions},
+        {"quickStartMode", "option", "Quick Start+", "", Kind::kToggle, nullptr, {}, {}},
+        {"screenSaverTimer", "option", "Screen saver after", "", Kind::kChoice, minutes, {}, {}},
+        {"remotePointer", "general", "Remote pointer", "", Kind::kToggle, nullptr, {}, {}},
+        {"standByLight", "option", "Standby light", "", Kind::kToggle, nullptr, {}, {}},
 
-        {"highContrast", "option", "", "High contrast", "", Kind::kToggle, nullptr, {}, {}},
-        {"greyscale", "option", "", "Grayscale", "", Kind::kToggle, nullptr, {}, {}},
-        {"menuTransparency", "option", "", "Menu transparency", "", Kind::kToggle, nullptr, {}, {}},
-        {"audioGuidance", "option", "", "Audio guidance", "", Kind::kToggle, nullptr, {}, {}},
+        {"highContrast", "option", "High contrast", "", Kind::kToggle, nullptr, {}, {}},
+        {"greyscale", "option", "Grayscale", "", Kind::kToggle, nullptr, {}, {}},
+        {"menuTransparency", "option", "Menu transparency", "", Kind::kToggle, nullptr, {}, {}},
+        {"audioGuidance", "option", "Audio guidance", "", Kind::kToggle, nullptr, {}, {}},
     };
 }
 
@@ -161,8 +159,6 @@ const std::vector<Item> &items() {
 // its own brightness, a new output its own sound mode), so a successful
 // choice or toggle write re-reads the group.
 std::string group(const std::string &cat) { return cat == "aiPicture" ? "picture" : cat; }
-
-std::string key_of(const Item &item) { return item.key.empty() ? item.id : item.key; }
 
 // Single-quoted for the shell: only the JSON payload is variable.
 std::string shell_quote(const std::string &s) {
@@ -385,7 +381,7 @@ void Tv::load(const std::vector<std::string> &ids) {
         const std::string cat = entry.first;
         const std::vector<std::string> ids_in_cat = entry.second;
         json_object *keys = json_object_new_array();
-        for (const std::string &id : ids_in_cat) json_object_array_add(keys, json_object_new_string(key_of(*item(id)).c_str()));
+        for (const std::string &id : ids_in_cat) json_object_array_add(keys, json_object_new_string(id.c_str()));
         json_object *params = json_object_new_object();
         json_object_object_add(params, "category", json_object_new_string(cat.c_str()));
         json_object_object_add(params, "keys", keys);
@@ -397,7 +393,7 @@ void Tv::load(const std::vector<std::string> &ids) {
             for (const std::string &id : ids_in_cat) {
                 json_object *v;
                 Setting s;
-                if (settings && json_object_object_get_ex(settings, key_of(*item(id)).c_str(), &v)) {
+                if (settings && json_object_object_get_ex(settings, id.c_str(), &v)) {
                     s.value = value_text(v, &s.numeric);
                     received(id, s, true);
                 } else {
@@ -414,7 +410,7 @@ void Tv::load(const std::vector<std::string> &ids) {
                 json_object *d = json_object_array_get_idx(results, i);
                 std::string key = get_string(d, "key");
                 for (const std::string &id : ids_in_cat) {
-                    if (key_of(*item(id)) != key) continue;
+                    if (id != key) continue;
                     Setting &s = state_[id];
                     json_object *ui, *values, *range, *array;
                     if (json_object_object_get_ex(d, "ui", &ui)) {
@@ -494,7 +490,7 @@ void Tv::save(const std::string &id, const std::string &value, std::function<voi
     const Setting &s = get(id);
     json_object *v = s.numeric ? json_object_new_int(int(std::lround(std::atof(value.c_str()))))
                                : json_object_new_string(value.c_str());
-    json_object_object_add(settings, key_of(*it).c_str(), v);
+    json_object_object_add(settings, it->id.c_str(), v);
     json_object *params = json_object_new_object();
     json_object_object_add(params, "category", json_object_new_string(it->cat.c_str()));
     json_object_object_add(params, "settings", settings);

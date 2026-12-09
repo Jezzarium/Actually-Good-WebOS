@@ -1,9 +1,9 @@
 #pragma once
 
 // The home screen: wallpaper, a status pill (clock, Inputs, Control Center,
-// settings) at the top right,
-// a glass dock of favourite apps, and the grid of all other apps below it.
-// Moving down into the grid scrolls the page up and blurs the wallpaper.
+// settings) at the top right, a glass dock of favourite apps, and the grid of
+// all other apps below it. Moving down into the grid scrolls the page up and
+// blurs the wallpaper.
 //
 // The pill is drawn by the Control Center (control/), the overlay app that is
 // on screen everywhere; Home lays it out, moves focus through it and publishes
@@ -77,8 +77,7 @@ public:
 
 private:
     // Focus rows: kPill is the status pill (column 0 Inputs, 1 Control Center,
-    // 2 settings), 0 the
-    // dock, 1.. the grid rows.
+    // 2 settings), 0 the dock, 1.. the grid rows.
     static constexpr int kPill = -1;
 
     struct Tile {
@@ -137,7 +136,7 @@ private:
     MenuResult menu_key(Menu &m, SDL_Keycode key);
     int menu_hit(const Menu &m, float x, float y) const;
     void menu_pointer(Menu &m, float x, float y);
-    void draw_menu(Painter &p, Menu &m, float x, float y, float width, float alpha);
+    void draw_menu(Painter &p, Menu &m, float x, float y, float width);
 
     // Settings.
     void open_settings();
@@ -198,9 +197,8 @@ private:
     uint32_t control_seq_ = 0;          // the last request from the Control Center handled
     uint32_t control_pointer_seq_ = 0;  // its pointer's last move onto a pill button
     uint64_t preloaded_ms_ = 0;         // when Home last loaded it
-    long long foreground_written_ = -1;  // /tmp/lgtv-control.foreground's mtime when last read
+    shell::Foreground fg_;              // the app in front, from /tmp/lgtv-control.foreground
     bool foreground_home_ = true;
-    std::string foreground_id_;  // the app in front, as that file last said
     uint64_t leaving_until_ = 0;        // an app was just launched: the pill goes before LG switches
     long long leaving_written_ = 0;
 

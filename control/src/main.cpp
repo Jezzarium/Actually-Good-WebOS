@@ -37,23 +37,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <fstream>
 #include <string>
 
 #include <sys/stat.h>
 
 namespace {
 
-const char *kAppId = "com.lgtvtweaks.control";
-const char *kHome = "com.lgtvtweaks.home";
 const int kScancodePlay = 450;  // LG remote's Play: not in SDL_webOS.h
 // tv/settings-key touches this just before it reloads the app hidden (Home
 // says so in the shared state instead). A relaunch that soon after is that
 // reload reaching a copy still running, not a request to open.
 const char *kPreloadMarker = "/tmp/lgtv-control.preload";
 constexpr uint64_t kPreloadAge = 3000;
-// The foreground app's id: tv/settings-key writes it on every change.
-const char *kForeground = "/tmp/lgtv-control.foreground";
 // Home publishes every frame, in front or not; older than this, it has
 // stopped (crashed or closed), and its pill goes. (A screen capture holds up
 // every app's frames for a second or two.)
@@ -76,13 +71,6 @@ std::string assets_dir() {
     return dir;
 }
 
-uint64_t since(uint64_t now, uint64_t then) { return now >= then ? now - then : 0; }
-
-long long mtime_ns(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0 ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : 0;
-}
-
 bool preload_relaunch(const shell::HomeState &home, long long &consumed_marker, uint64_t &consumed_preload_ms) {
     struct stat st;
     if (stat(kPreloadMarker, &st) == 0) {
@@ -94,34 +82,12 @@ bool preload_relaunch(const shell::HomeState &home, long long &consumed_marker, 
         }
     }
     uint64_t now = shell::now_ms();
-    if (home.preload_ms && home.preload_ms != consumed_preload_ms && since(now, home.preload_ms) <= kPreloadAge) {
+    if (home.preload_ms && home.preload_ms != consumed_preload_ms && shell::since(now, home.preload_ms) <= kPreloadAge) {
         consumed_preload_ms = home.preload_ms;
         return true;
     }
     return false;
 }
-
-// The foreground app, from kForeground.
-struct Foreground {
-    long long written = -1;
-    std::string id;
-
-    // Reads the file again if it was written; true if the id changed.
-    bool update() {
-        struct stat st;
-        long long w = stat(kForeground, &st) == 0 ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : 0;
-        if (w == written) return false;
-        written = w;
-        std::ifstream f(kForeground);
-        std::string next;
-        std::getline(f, next);
-        if (next == id) return false;
-        id = next;
-        return true;
-    }
-    // No file yet (tv/settings-key starts a while after Home at boot): Home is the first app.
-    bool home() const { return !written || id == kHome; }
-};
 
 // What a frame of the pill shows, to skip drawing the same one again.
 struct PillFrame {
@@ -144,8 +110,6 @@ struct Region {
     int x = 0, y = 0, w = -1, h = -1;  // w -1: never set
     bool operator==(const Region &o) const { return x == o.x && y == o.y && w == o.w && h == o.h; }
 };
-
-bool inside(Rect r, float x, float y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
 
 }  // namespace
 
@@ -202,7 +166,7 @@ int main(int argc, char **argv) {
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
     Luna luna;
-    if (!luna.connect(kAppId)) LOG("control: no Luna bus");
+    if (!luna.connect(shell::kControlAppId)) LOG("control: no Luna bus");
     Tv tv(luna);
     Bluetooth bt(tv);
     Panel panel;
@@ -241,9 +205,9 @@ int main(int argc, char **argv) {
     uint64_t handled_at = 0, backdrop_checked = 0;
     // If this process itself was cold-started by a preload, consume that marker
     // so a real Settings key press right after isn't mistaken for the preload.
-    long long consumed_marker = start_hidden ? mtime_ns(kPreloadMarker) : 0;
+    long long consumed_marker = start_hidden ? shell::mtime_ns(kPreloadMarker) : 0;
     uint64_t consumed_preload_ms = start_hidden ? home.preload_ms : 0;
-    Foreground fg;
+    shell::Foreground fg;
     fg.update();
 
     // While open, the pill's focus is the app's own: lit only while focus is
@@ -253,9 +217,9 @@ int main(int argc, char **argv) {
     bool over_home = false;   // opened over Home: its glass and its gear
     std::string opened_over;  // the foreground app when it opened
 
-    auto home_alive = [&]() { return home.alive_ms && since(shell::now_ms(), home.alive_ms) < kHomeAlive; };
+    auto home_alive = [&]() { return home.alive_ms && shell::since(shell::now_ms(), home.alive_ms) < kHomeAlive; };
     // Home in front and drawing: its pill is shown.
-    auto home_front = [&]() { return fg.home() && home.front && home_alive(); };
+    auto home_front = [&]() { return fg.is_home() && home.front && home_alive(); };
     auto root_button = [&]() { return panel.root() == Panel::Root::kInputs ? Pill::kInputs : Pill::kControl; };
     auto ask_home = [&](shell::HomeRequest request, int arg = 0) {
         me.request = request;
@@ -268,8 +232,8 @@ int main(int argc, char **argv) {
     auto open = [&](Panel::Root root) {
         bool was_open = panel.is_open();
         if (!was_open) {
-            over_home = fg.home();
-            opened_over = over_home ? std::string(kHome) : fg.id;
+            over_home = fg.is_home();
+            opened_over = over_home ? std::string(shell::kHomeAppId) : fg.id;
             // From where Home's pill focus was, so it doesn't jump.
             for (int i = 0; i < Pill::kButtons; i++) pill_focus[i].snap(home_front() ? home.pill_focus[i] : 0);
         }
@@ -318,7 +282,8 @@ int main(int argc, char **argv) {
     // Shown at start: Home's request that started it, or the Settings key.
     if (!start_hidden) {
         uint64_t now = shell::now_ms();
-        bool requested = home.request != shell::kNoRequest && home.request_ms && since(now, home.request_ms) < kRequestAge;
+        bool requested = home.request != shell::kNoRequest && home.request_ms &&
+                         shell::since(now, home.request_ms) < kRequestAge;
         if (requested) open_requested(home.request);
         else open(Panel::Root::kSettings);
         handled_at = now;
@@ -369,7 +334,7 @@ int main(int argc, char **argv) {
                     panel.set_active(false);
                     pill_button = button;
                 } else {
-                    if (inside(panel.rect(), x, y)) panel.set_active(true);
+                    if (panel.rect().contains(x, y)) panel.set_active(true);
                     panel.pointer_move(x, y);
                 }
                 continue;
@@ -423,7 +388,7 @@ int main(int argc, char **argv) {
         if (home.request_seq != handled_request) {
             handled_request = home.request_seq;
             handled_at = now;
-            if (home.request_ms && since(now, home.request_ms) < kRequestAge) open_requested(home.request);
+            if (home.request_ms && shell::since(now, home.request_ms) < kRequestAge) open_requested(home.request);
         }
         me.alive_ms = now;
         shared.set_control(me);
@@ -431,7 +396,7 @@ int main(int argc, char **argv) {
             // The Settings key launches the app: open it, or close it when it
             // is already open.
             if (preload_relaunch(home, consumed_marker, consumed_preload_ms)) LOG("control: relaunch from a preload, ignored");
-            else if (handled_at && since(now, handled_at) < kRequestRelaunch) LOG("control: relaunch for Home's request, ignored");
+            else if (handled_at && shell::since(now, handled_at) < kRequestRelaunch) LOG("control: relaunch for Home's request, ignored");
             else if (panel.is_open()) close(true);
             else open(Panel::Root::kSettings);
         }
@@ -452,10 +417,7 @@ int main(int argc, char **argv) {
         bool pill_animating = false;
         for (int i = 0; i < Pill::kButtons; i++) {
             pill_focus[i].target = !panel.active() && pill_button == i ? 1 : 0;
-            if (pill_focus[i].active(0.0005f, 0.005f)) {
-                pill_animating = true;
-                pill_focus[i].step(dt, kFocusStiffness, kFocusDamping, 0.0005f, 0.005f);
-            }
+            if (pill_focus[i].step(dt, kFocusStiffness, kFocusDamping)) pill_animating = true;
         }
         if (!resident && panel.faded_out()) break;
 
@@ -483,11 +445,11 @@ int main(int argc, char **argv) {
             frame.focus[i] = home_focus + (pill_focus[i].x - home_focus) * k;
         }
         frame.gear = pill.gear();
-        if (fg.home() && now - backdrop_checked > kBackdropCheck) {
+        if (fg.is_home() && now - backdrop_checked > kBackdropCheck) {
             panel.load_backdrop();
             backdrop_checked = now;
         }
-        frame.glass = fg.home() && panel.backdrop().id;
+        frame.glass = fg.is_home() && panel.backdrop().id;
         frame.backdrop = panel.backdrop_version();
         frame.minute = pill.minute();
 

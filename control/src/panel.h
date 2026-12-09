@@ -94,7 +94,6 @@ private:
     struct Page {
         enum Kind { kMain, kPicker, kMore, kSection, kBluetooth, kInputs } kind = kMain;
         std::string title, arg;  // arg: the setting picked, or the section
-        Texture title_tex;
         std::vector<Cell> cells;
         std::vector<std::vector<int>> grid;  // focus rows of cell indices
         int row = 0, col = 0;
@@ -146,7 +145,6 @@ private:
     int held_count_ = 0;
     unsigned held_last_ = 0;
 
-    bool pointer_ = false;
     float px_ = 0, py_ = 0;
 
     Texture toast_;

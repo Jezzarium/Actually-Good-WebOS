@@ -18,6 +18,10 @@ inline Color rgb(uint32_t hex, float a = 1) {
     return {((hex >> 16) & 0xff) / 255.f, ((hex >> 8) & 0xff) / 255.f, (hex & 0xff) / 255.f, a};
 }
 
+inline Color mix(Color a, Color b, float t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t};
+}
+
 struct Rect {
     float x, y, w, h;
 
@@ -26,6 +30,7 @@ struct Rect {
         return {x + w * (1 - s) / 2, y + h * (1 - s) / 2, w * s, h * s};
     }
     Rect inset(float d) const { return {x + d, y + d, w - 2 * d, h - 2 * d}; }
+    bool contains(float px, float py) const { return px >= x && px < x + w && py >= y && py < y + h; }
 };
 
 struct Texture {
@@ -68,6 +73,9 @@ public:
     // wallpaper's grid dim so no separate full-screen pass is needed).
     void glass(Rect r, float radius, Color tint, float opacity = 1,
                float dim_top = 0, float dim_bottom = 0);
+    // Opaque dark glass inside a faint light rim, used over apps where no
+    // blurred backdrop is available.
+    void dark_glass(Rect r, float radius, float opacity = 1);
     // Soft shadow of the rounded rect r, spread over blur pixels on each side.
     // hollow: skip the opaque inner rectangle (safe when an opaque un-offset
     // shape of the same rect and radius is drawn over the shadow).
@@ -88,6 +96,7 @@ private:
     void set_blend(bool enable);
     void bind_tex(GLuint id);
     void set_angle_uniform(Prog &p);
+    void set_rounded_uniforms(Prog &p, Rect r, float radius);
 
     int screen_w_ = 0, screen_h_ = 0;
     float angle_ = 0;
@@ -95,7 +104,7 @@ private:
     GLuint cur_prog_ = 0;
     Texture backdrop_;
 
-    Prog wp_sharp_, wp_blur_, wp_mix_;
+    Prog wp_single_, wp_mix_;
     Prog plain_fill_, plain_tex_;
     Prog rounded_fill_, rounded_tex_;
     Prog glass_, shadow_, shine_;

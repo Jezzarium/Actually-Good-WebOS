@@ -74,7 +74,7 @@ open_home() {
         while read -r line; do
             # "processing" replies are steps inside a transition, not a settled state.
             case "$line" in *'"processing"'*) continue ;; esac
-            state=$(echo "$line" | field state)
+            state=$(printf '%s' "$line" | field state)
             [ -n "$state" ] || continue
             # A wake: back to Active from standby/suspend (not from screensaver or screen-off).
             if [ "$state" = Active ] && [ "$prev" != Active ] && [ "$prev" != "Screen Saver" ] && [ "$prev" != "Screen Off" ]; then

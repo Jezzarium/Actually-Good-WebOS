@@ -4,16 +4,16 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#include <cstdio>
 
 namespace shell {
 
@@ -67,6 +67,23 @@ uint64_t now_ms() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return uint64_t(ts.tv_sec) * 1000 + uint64_t(ts.tv_nsec) / 1000000;
+}
+
+long long mtime_ns(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : 0;
+}
+
+bool Foreground::update() {
+    long long w = mtime_ns(kForegroundPath);
+    if (w == written) return false;
+    written = w;
+    std::ifstream f(kForegroundPath);
+    std::string next;
+    std::getline(f, next);
+    if (next == id) return false;
+    id = std::move(next);
+    return true;
 }
 
 State::~State() {

@@ -3,10 +3,10 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
-#include <fstream>
 #include <map>
 #include <set>
 
@@ -50,12 +50,6 @@ constexpr float kWiggleAngle = 0.035f, kWiggleSpeed = 15;
 constexpr float kMenuPad = 12, kMenuRowH = 72, kMenuRadius = 30;
 constexpr float kTileMenuW = 300, kSettingsW = 820, kMenuTitleH = 92;
 
-// The Control Center (control/): an overlay app that draws the pill and opens
-// from it.
-const char *kControlCenter = "com.lgtvtweaks.control";
-const char *kHomeId = "com.lgtvtweaks.home";
-// The app in front: tv/settings-key writes its id on every change.
-const char *kForeground = "/tmp/lgtv-control.foreground";
 // The Control Center counts as running while it says so this recently (it
 // does several times a second); otherwise Home loads it again, hidden, at
 // most every kPreloadInterval.
@@ -73,28 +67,12 @@ constexpr uint64_t kLaunchDelayMs = 45;
 // Wallpapers: bundled in assets/wallpapers, plus any the user copies here.
 const char *kUserWallpapers = "/var/lib/lgtv-home/wallpapers";
 const char *kDefaultWallpaper = "Beach.jpg";
-// The blurred wallpaper, for the Control Center's glass (control/src/panel.cpp
-// reads it). /tmp is the TV's own: both apps' jails share it.
-const char *kBackdrop = "/tmp/lgtv-home-backdrop.bmp";
 // Automatic appearance: night between these hours.
 constexpr int kNightFrom = 19, kNightTo = 7;
 
 Color shade(uint32_t hex, float k, float lift = 0) {
     Color c = rgb(hex);
     return {std::min(1.f, c.r * k + lift), std::min(1.f, c.g * k + lift), std::min(1.f, c.b * k + lift), 1};
-}
-
-bool inside(Rect r, float x, float y) {
-    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-}
-
-uint64_t since(uint64_t now, uint64_t then) { return now >= then ? now - then : 0; }
-
-// When the foreground file was last written; zero if it isn't there.
-long long foreground_written() {
-    struct stat st;
-    if (stat(kForeground, &st) != 0) return 0;
-    return st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
 }
 
 }  // namespace
@@ -175,7 +153,7 @@ void Home::load_wallpaper_image() {
     destroy(wallpaper_.sharp);
     destroy(wallpaper_.blurred);
     wallpaper_ = load_wallpaper(wallpaper_path(layout_.wallpaper.empty() ? kDefaultWallpaper : layout_.wallpaper),
-                                w_, h_, kBackdrop);
+                                w_, h_, shell::kBackdropPath);
     mark_dirty();
 }
 
@@ -582,7 +560,7 @@ bool Home::hit_tile(float x, float y, int *row, int *col) const {
         for (int c = 0; c < row_length(r); c++) {
             Rect t = tile_rect(r, c);
             t.y -= scroll_.x;
-            if (inside(t, x, y)) {
+            if (t.contains(x, y)) {
                 *row = r;
                 *col = c;
                 return true;
@@ -630,15 +608,15 @@ void Home::pointer_up() {
     // A click.
     for (Menu *m : {&settings_, &tile_menu_}) {
         if (!m->open) continue;
-        if (!inside(m->rect, px_, py_)) m->hide();
+        if (!m->rect.contains(px_, py_)) m->hide();
         else if (menu_hit(*m, px_, py_) >= 0) press(SDLK_RETURN);
         return;
     }
     if (moving_) return press(SDLK_RETURN);  // drop
     int row, col;
     bool on_button = row_ == kPill && pill_.hit(px_, py_) == col_;
-    bool on_tile = hit_tile(px_, py_, &row, &col) && row == row_ && col == col_;
-    if (on_button || on_tile) activate();
+    bool over_tile = hit_tile(px_, py_, &row, &col) && row == row_ && col == col_;
+    if (on_button || over_tile) activate();
 }
 
 void Home::wheel(int steps) {
@@ -696,7 +674,7 @@ Home::MenuResult Home::menu_key(Menu &m, SDL_Keycode key) {
 }
 
 int Home::menu_hit(const Menu &m, float x, float y) const {
-    if (!inside(m.rect, x, y)) return -1;
+    if (!m.rect.contains(x, y)) return -1;
     float header = m.title.id ? kMenuTitleH : 0;
     int i = int(std::floor((y - m.rect.y - header - kMenuPad) / kMenuRowH));
     return i >= 0 && i < int(m.rows.size()) ? i : -1;
@@ -711,8 +689,8 @@ void Home::menu_pointer(Menu &m, float x, float y) {
     }
 }
 
-void Home::draw_menu(Painter &p, Menu &m, float x, float y, float width, float alpha) {
-    float a = std::clamp(m.anim.x, 0.f, 1.f) * alpha;
+void Home::draw_menu(Painter &p, Menu &m, float x, float y, float width) {
+    float a = std::clamp(m.anim.x, 0.f, 1.f);
     if (a < 0.01f) return;
     // Drops in a little as it opens, on whole pixels: text inside is rounded to
     // pixels too, and a sub-pixel offset while the spring settles made it flicker
@@ -765,30 +743,23 @@ void Home::request(shell::Request r) {
     // launching it starts it, and it reads the request as it starts.
     uint64_t alive = shared_.control().alive_ms;
     uint64_t now = shell::now_ms();
-    if ((!alive || since(now, alive) > kControlAlive) && on_launch) on_launch(kControlCenter, "");
+    if ((!alive || shell::since(now, alive) > kControlAlive) && on_launch) on_launch(shell::kControlAppId, "");
 }
 
 void Home::launch_app(const std::string &app_id) {
     // The pill (the Control Center's window) would otherwise linger over the
     // new app until the foreground changes; it goes now.
     leaving_until_ = shell::now_ms() + kLeavingTime;
-    leaving_written_ = foreground_written();
+    leaving_written_ = shell::mtime_ns(shell::kForegroundPath);
     publish();
     if (on_launch) on_launch(app_id, "");
 }
 
 bool Home::front() {
-    long long written = foreground_written();
-    if (written != foreground_written_) {
-        foreground_written_ = written;
-        std::ifstream f(kForeground);
-        std::string id;
-        std::getline(f, id);
-        // No file yet (tv/settings-key starts after Home at boot): Home is the first app.
-        foreground_home_ = !written || id == kHomeId;
-        foreground_id_ = id;
-    }
-    if (leaving_until_ && (written != leaving_written_ || shell::now_ms() > leaving_until_)) leaving_until_ = 0;
+    long long prev_written = fg_.written;
+    fg_.update();
+    if (fg_.written != prev_written) foreground_home_ = fg_.is_home();
+    if (leaving_until_ && (fg_.written != leaving_written_ || shell::now_ms() > leaving_until_)) leaving_until_ = 0;
     return foreground_home_ && !leaving_until_;
 }
 
@@ -816,14 +787,14 @@ void Home::watch_control() {
     }
     // Keep it loaded: it draws the pill.
     uint64_t now = shell::now_ms();
-    if (shared_.is_open() && (!c.alive_ms || since(now, c.alive_ms) > kControlAlive) &&
-        (!preloaded_ms_ || since(now, preloaded_ms_) > kPreloadInterval) && published_.front && on_launch) {
+    if (shared_.is_open() && (!c.alive_ms || shell::since(now, c.alive_ms) > kControlAlive) &&
+        (!preloaded_ms_ || shell::since(now, preloaded_ms_) > kPreloadInterval) && published_.front && on_launch) {
         LOG("home: the Control Center isn't running; loading it");
         preloaded_ms_ = now;
         // A launch reaching a copy that is running after all must not open it.
         published_.preload_ms = now;
         publish();
-        on_launch(kControlCenter, R"({"hidden":true})");
+        on_launch(shell::kControlAppId, R"({"hidden":true})");
     }
 }
 
@@ -863,7 +834,7 @@ void Home::update(float dt) {
     if (holding_ && !held_long_) {
         int row, col;
         bool on_focus = !hold_pointer_ || (hit_tile(px_, py_, &row, &col) && row == row_ && col == col_);
-        if (since(shell::now_ms(), hold_start_ms_) >= kLongPressMs && on_focus) {
+        if (shell::since(shell::now_ms(), hold_start_ms_) >= kLongPressMs && on_focus) {
             held_long_ = true;
             long_press();
         }
@@ -875,16 +846,10 @@ void Home::update(float dt) {
 
     bool animating = false;
     auto step_px = [&](Spring &s, float stiff, float damp) {
-        if (s.active(0.05f, 0.5f)) {
-            animating = true;
-            s.step(dt, stiff, damp, 0.05f, 0.5f);
-        }
+        if (s.step(dt, stiff, damp, 0.05f, 0.5f)) animating = true;
     };
     auto step_unit = [&](Spring &s, float stiff, float damp) {
-        if (s.active(0.0005f, 0.005f)) {
-            animating = true;
-            s.step(dt, stiff, damp, 0.0005f, 0.005f);
-        }
+        if (s.step(dt, stiff, damp)) animating = true;
     };
 
     for (int i = 0; i < int(tiles_.size()); i++) {
@@ -903,7 +868,7 @@ void Home::update(float dt) {
         if (pointer_ && !menus && !moving_ && row == row_ && col == col_) {
             Rect r = slot;
             r.y -= scroll_.x;
-            if (inside(r, px_, py_)) {
+            if (r.contains(px_, py_)) {
                 lx = std::clamp((px_ - (r.x + r.w / 2)) / (r.w / 2), -1.f, 1.f) * 0.8f;
                 ly = std::clamp((py_ - (r.y + r.h / 2)) / (r.h / 2), -1.f, 1.f) * 0.8f;
             }
@@ -951,7 +916,7 @@ void Home::focus_gained() {
     // (settings-key writes Home's id a moment later), and the compositor is
     // shrinking it into the tile.
     front();
-    if (!launched_.empty() && foreground_id_ == launched_) {
+    if (!launched_.empty() && fg_.id == launched_) {
         tile_closing_ = true;
         tile_interrupted_ = false;
         hide_tile(kTileClosing);
@@ -1088,8 +1053,6 @@ void Home::draw_tile(Painter &p, int index) {
 
 void Home::render(Painter &p) {
     float g = std::clamp(grid_.x, 0.f, 1.f);
-    Rect screen{0, 0, float(w_), float(h_)};
-
     float n = std::clamp(night_.x, 0.f, 1.f);
     p.set_backdrop(wallpaper_.blurred);
     // Wallpaper: single opaque pass combining sharp/blurred crossfade, night
@@ -1105,9 +1068,7 @@ void Home::render(Painter &p) {
               kTileH + 2 * kDockPad};
     if (dock.y + dock.h + 40 > 0 && dock.y - 40 < h_) {
         p.shadow(dock, 46, 40, rgb(0x000000, 0.25f), 1.f, true);
-        Color day_glass = rgb(0xffffff, 0.12f), night_glass = rgb(0x0b1016, 0.40f);
-        Color glass{day_glass.r + (night_glass.r - day_glass.r) * n, day_glass.g + (night_glass.g - day_glass.g) * n,
-                    day_glass.b + (night_glass.b - day_glass.b) * n, day_glass.a + (night_glass.a - day_glass.a) * n};
+        Color glass = mix(rgb(0xffffff, 0.12f), rgb(0x0b1016, 0.40f), n);
         p.glass(dock, 46, glass, 1.f, 0.35f * g, 0.45f * g);
     }
 
@@ -1127,7 +1088,7 @@ void Home::render(Painter &p) {
     // (The pill is the Control Center's, above this window: it isn't dimmed.)
     float dim = std::max(std::clamp(tile_menu_.anim.x, 0.f, 1.f), std::clamp(settings_.anim.x, 0.f, 1.f));
     if (dim > 0.01f) {
-        p.fill(screen, 0, rgb(0x000000, 0.30f), rgb(0x000000, 0.30f), dim);
+        p.fill({0, 0, float(w_), float(h_)}, 0, rgb(0x000000, 0.30f), rgb(0x000000, 0.30f), dim);
         // The tile being edited stays bright above the dimming.
         if (tile_menu_.anim.x > 0.01f && focused >= 0) draw_tile(p, focused);
     }
@@ -1139,9 +1100,9 @@ void Home::render(Painter &p) {
         index_to_slot(focused, &row, &col);
         float my = t.y + t.h + (row >= 1 ? 72 : 28);  // clear of the caption in the grid
         if (my + mh > h_ - 20) my = t.y - 28 - mh;
-        draw_menu(p, tile_menu_, t.x, my, kTileMenuW, 1);
+        draw_menu(p, tile_menu_, t.x, my, kTileMenuW);
     }
     // Drops from the pill's corner, like Inputs and the Control Center.
     Rect pill = pill_.rect();
-    draw_menu(p, settings_, pill.x + pill.w - kSettingsW, pill.y + pill.h + 14, kSettingsW, 1);
+    draw_menu(p, settings_, pill.x + pill.w - kSettingsW, pill.y + pill.h + 14, kSettingsW);
 }

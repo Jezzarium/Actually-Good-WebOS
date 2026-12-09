@@ -39,9 +39,7 @@ private:
         bool has_edge = false;
         uint32_t edge = 0;
     };
-    enum class State { kQueued, kReady, kFailed };
     struct Entry {
-        State state = State::kQueued;
         Texture texture;
         bool has_edge = false;
         uint32_t edge = 0;

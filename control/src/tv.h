@@ -32,7 +32,7 @@ struct Setting {
 };
 
 struct Item {
-    std::string id, cat, key, label, icon;
+    std::string id, cat, label, icon;
     Kind kind;
     // Display text for a value; empty: on/off or humanized.
     std::function<std::string(const std::string &value)> format;

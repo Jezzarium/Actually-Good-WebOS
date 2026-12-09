@@ -16,4 +16,5 @@ while time.time() - t0 < 1.6:
                     json.dumps({'output': path, 'format': 'JPG'})], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     times.append((i, round((s - t0) * 1000), round((time.time() - t0) * 1000)))
     i += 1
-json.dump(times, open(out + '/times.json', 'w'))
+with open(out + '/times.json', 'w') as f:
+    json.dump(times, f)

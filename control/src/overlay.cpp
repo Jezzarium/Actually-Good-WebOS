@@ -41,16 +41,20 @@ void on_relaunch(void *device, SDL_Window *window) {
 wl_compositor *bind_compositor(wl_display *display) {
     wl_event_queue *queue = wl_display_create_queue(display);
     auto *wrapper = static_cast<wl_display *>(wl_proxy_create_wrapper(display));
-    if (!queue || !wrapper) return nullptr;
+    if (!queue || !wrapper) {
+        if (wrapper) wl_proxy_wrapper_destroy(wrapper);
+        if (queue) wl_event_queue_destroy(queue);
+        return nullptr;
+    }
     wl_proxy_set_queue(reinterpret_cast<wl_proxy *>(wrapper), queue);
     wl_registry *registry = wl_display_get_registry(wrapper);
     wl_proxy_wrapper_destroy(wrapper);
     wl_compositor *compositor = nullptr;
     static const wl_registry_listener listener = {
-        [](void *data, wl_registry *registry, uint32_t name, const char *interface, uint32_t) {
+        [](void *data, wl_registry *reg, uint32_t name, const char *interface, uint32_t) {
             auto **out = static_cast<wl_compositor **>(data);
             if (!*out && std::strcmp(interface, wl_compositor_interface.name) == 0) {
-                *out = static_cast<wl_compositor *>(wl_registry_bind(registry, name, &wl_compositor_interface, 1));
+                *out = static_cast<wl_compositor *>(wl_registry_bind(reg, name, &wl_compositor_interface, 1));
             }
         },
         [](void *, wl_registry *, uint32_t) {},
