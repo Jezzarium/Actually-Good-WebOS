@@ -64,7 +64,7 @@ What the window does:
 
 | | Panel closed | Panel open |
 |---|---|---|
-| Home in front | On screen, without the remote (`needFocus` false). Draws only the pill, as Home publishes it, and only when that changes (or the minute does); otherwise it doesn't swap, so the compositor has nothing new to composite. Polls the state every 16 ms. Input region: the pill (none in the grid). | Pill (with the gear), the screen dimmed 30% behind it, the panel or Inputs menu under it. Takes the remote. Input region: the whole screen. |
+| Home in front | On screen, without the remote (`needFocus` false). Draws only the pill, as Home publishes it, and only when that changes (or the minute does); otherwise it doesn't swap, so the compositor has nothing new to composite. Polls the state every 8 ms. Input region: the pill (none in the grid). | Pill (with the gear), the screen dimmed 30% behind it, the panel or Inputs menu under it. Takes the remote. Input region: the whole screen. |
 | Any other app | Off screen (`windowPosX` 1920) and idle, waking every 50 ms. | The same, but the pill has no gear and dark glass. |
 
 With the panel open, Up from its top row moves focus to the pill (the panel's highlight goes;

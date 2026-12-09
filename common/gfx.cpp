@@ -2,7 +2,6 @@
 
 #include "log.h"
 
-#include <cmath>
 #include <cstring>
 
 namespace {
@@ -68,14 +67,14 @@ uniform vec4 u_quad;
 uniform vec4 u_rect;
 uniform vec2 u_screen;
 uniform float u_angle;
-uniform vec3 u_shine;
+uniform vec2 u_shine;
 varying highp vec2 v_p;
 varying mediump vec2 v_sp;
 void main() {
     vec2 p = u_quad.xy + a_pos * u_quad.zw;
     vec2 c = u_rect.xy + u_rect.zw * 0.5;
     v_p = p - c;
-    v_sp = (a_pos - u_shine.xy) * vec2(1.0, u_rect.w / u_rect.z * 1.6);
+    v_sp = (a_pos - u_shine) * vec2(1.0, u_rect.w / u_rect.z * 1.6);
     if (u_angle != 0.0) {
         float s = sin(u_angle), k = cos(u_angle);
         p = c + mat2(k, s, -s, k) * v_p;
@@ -317,6 +316,8 @@ bool Painter::build_prog(Prog &p, const char *vs, const char *fs) {
         char log[1024];
         glGetProgramInfoLog(p.id, sizeof log, nullptr, log);
         LOG("link: %s", log);
+        glDeleteProgram(p.id);
+        p.id = 0;
         return false;
     }
     p.u_quad = glGetUniformLocation(p.id, "u_quad");
@@ -348,8 +349,7 @@ bool Painter::build_prog(Prog &p, const char *vs, const char *fs) {
 bool Painter::init(int screen_w, int screen_h) {
     screen_w_ = screen_w;
     screen_h_ = screen_h;
-    if (!build_prog(wp_sharp_, kVsWallpaper, kFsWpSingle) ||
-        !build_prog(wp_blur_, kVsWallpaper, kFsWpSingle) ||
+    if (!build_prog(wp_single_, kVsWallpaper, kFsWpSingle) ||
         !build_prog(wp_mix_, kVsWallpaper, kFsWpMix) ||
         !build_prog(plain_fill_, kVsPlain, kFsPlainFill) ||
         !build_prog(plain_tex_, kVsPlain, kFsPlainTex) ||
@@ -405,6 +405,14 @@ void Painter::set_angle_uniform(Prog &p) {
     }
 }
 
+void Painter::set_rounded_uniforms(Prog &p, Rect r, float radius) {
+    set_angle_uniform(p);
+    glUniform4f(p.u_quad, r.x, r.y, r.w, r.h);
+    glUniform4f(p.u_rect, r.x, r.y, r.w, r.h);
+    glUniform2f(p.u_half_r, r.w * 0.5f - radius, r.h * 0.5f - radius);
+    glUniform1f(p.u_radius, radius);
+}
+
 void Painter::set_rotation(float radians) { angle_ = radians; }
 
 void Painter::wallpaper(const Texture &sharp, const Texture &blurred, float blur_mix,
@@ -415,19 +423,14 @@ void Painter::wallpaper(const Texture &sharp, const Texture &blurred, float blur
     float na0 = night_top.a * night_mix, na1 = night_bottom.a * night_mix;
     float da0 = dim_top * dim_mix, da1 = dim_bottom * dim_mix;
 
-    if (blur_mix <= 0.001f || !blurred.id) {
-        use(wp_sharp_);
-        glUniform3f(wp_sharp_.u_night_rgb, night_top.r, night_top.g, night_top.b);
-        glUniform2f(wp_sharp_.u_night_a, na0, na1);
-        glUniform2f(wp_sharp_.u_dim_a, da0, da1);
-        bind_tex(sharp.id);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    } else if (blur_mix >= 0.999f || !sharp.id) {
-        use(wp_blur_);
-        glUniform3f(wp_blur_.u_night_rgb, night_top.r, night_top.g, night_top.b);
-        glUniform2f(wp_blur_.u_night_a, na0, na1);
-        glUniform2f(wp_blur_.u_dim_a, da0, da1);
-        bind_tex(blurred.id);
+    bool single_sharp = blur_mix <= 0.001f || !blurred.id;
+    bool single_blur = !single_sharp && (blur_mix >= 0.999f || !sharp.id);
+    if (single_sharp || single_blur) {
+        use(wp_single_);
+        glUniform3f(wp_single_.u_night_rgb, night_top.r, night_top.g, night_top.b);
+        glUniform2f(wp_single_.u_night_a, na0, na1);
+        glUniform2f(wp_single_.u_dim_a, da0, da1);
+        bind_tex(single_sharp ? sharp.id : blurred.id);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     } else {
         use(wp_mix_);
@@ -456,11 +459,7 @@ void Painter::fill(Rect r, float radius, Color top, Color bottom, float opacity)
         return;
     }
     use(rounded_fill_);
-    set_angle_uniform(rounded_fill_);
-    glUniform4f(rounded_fill_.u_quad, r.x, r.y, r.w, r.h);
-    glUniform4f(rounded_fill_.u_rect, r.x, r.y, r.w, r.h);
-    glUniform2f(rounded_fill_.u_half_r, r.w * 0.5f - radius, r.h * 0.5f - radius);
-    glUniform1f(rounded_fill_.u_radius, radius);
+    set_rounded_uniforms(rounded_fill_, r, radius);
     glUniform4f(rounded_fill_.u_c0, top.r, top.g, top.b, top.a * opacity);
     glUniform4f(rounded_fill_.u_c1, bottom.r, bottom.g, bottom.b, bottom.a * opacity);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -470,12 +469,8 @@ void Painter::shine(Rect r, float radius, float sx, float sy, float strength) {
     if (strength <= 0.001f) return;
     set_blend(true);
     use(shine_);
-    set_angle_uniform(shine_);
-    glUniform4f(shine_.u_quad, r.x, r.y, r.w, r.h);
-    glUniform4f(shine_.u_rect, r.x, r.y, r.w, r.h);
-    glUniform2f(shine_.u_half_r, r.w * 0.5f - radius, r.h * 0.5f - radius);
-    glUniform1f(shine_.u_radius, radius);
-    glUniform3f(shine_.u_shine, sx, sy, strength);
+    set_rounded_uniforms(shine_, r, radius);
+    glUniform2f(shine_.u_shine, sx, sy);
     glUniform1f(shine_.u_c1, strength);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
@@ -492,11 +487,7 @@ void Painter::image(Rect r, float radius, const Texture &t, Color tint, float op
         return;
     }
     use(rounded_tex_);
-    set_angle_uniform(rounded_tex_);
-    glUniform4f(rounded_tex_.u_quad, r.x, r.y, r.w, r.h);
-    glUniform4f(rounded_tex_.u_rect, r.x, r.y, r.w, r.h);
-    glUniform2f(rounded_tex_.u_half_r, r.w * 0.5f - radius, r.h * 0.5f - radius);
-    glUniform1f(rounded_tex_.u_radius, radius);
+    set_rounded_uniforms(rounded_tex_, r, radius);
     glUniform4f(rounded_tex_.u_c0, tint.r, tint.g, tint.b, tint.a * opacity);
     bind_tex(t.id);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -510,15 +501,16 @@ void Painter::glass(Rect r, float radius, Color tint, float opacity, float dim_t
     if (!backdrop_.id || opacity <= 0.001f) return;
     set_blend(true);
     use(glass_);
-    set_angle_uniform(glass_);
-    glUniform4f(glass_.u_quad, r.x, r.y, r.w, r.h);
-    glUniform4f(glass_.u_rect, r.x, r.y, r.w, r.h);
-    glUniform2f(glass_.u_half_r, r.w * 0.5f - radius, r.h * 0.5f - radius);
-    glUniform1f(glass_.u_radius, radius);
+    set_rounded_uniforms(glass_, r, radius);
     glUniform4f(glass_.u_c0, tint.r, tint.g, tint.b, tint.a);
     glUniform4f(glass_.u_c1, opacity, dim_top, dim_bottom, 0.f);
     bind_tex(backdrop_.id);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+void Painter::dark_glass(Rect r, float radius, float opacity) {
+    fill(r, radius, rgb(0xffffff, 0.16f), rgb(0xffffff, 0.06f), opacity);
+    fill(r.inset(1.5f), radius - 1.5f, rgb(0x15191f), rgb(0x15191f), opacity);
 }
 
 void Painter::shadow(Rect r, float radius, float blur, Color color, float opacity, bool hollow) {

@@ -57,7 +57,7 @@ trim() {
         while read -r line; do
             # "processing" replies are steps inside a transition, not a settled state.
             case "$line" in *'"processing"'*) continue ;; esac
-            state=$(echo "$line" | sed -n 's/.*"state": *"\([^"]*\)".*/\1/p')
+            state=$(printf '%s' "$line" | sed -n 's/.*"state": *"\([^"]*\)".*/\1/p')
             [ -n "$state" ] || continue
             # A wake: back to Active from standby/suspend (not from screensaver or screen-off).
             if [ "$state" = Active ] && [ "$prev" != Active ] && [ "$prev" != "Screen Saver" ] && [ "$prev" != "Screen Off" ]; then

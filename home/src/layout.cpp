@@ -1,6 +1,7 @@
 #include "layout.h"
 
 #include "log.h"
+#include "luna.h"
 
 #include <json-c/json.h>
 
@@ -33,14 +34,8 @@ bool Layout::load(const std::string &path) {
     if (!obj) return false;
     order = strings(obj, "order");
     hidden = strings(obj, "hidden");
-    auto text = [obj](const char *key, const char *fallback) {
-        json_object *v;
-        return json_object_object_get_ex(obj, key, &v) && json_object_is_type(v, json_type_string)
-                   ? std::string(json_object_get_string(v))
-                   : std::string(fallback);
-    };
-    wallpaper = text("wallpaper", "");
-    appearance = text("appearance", "auto");
+    wallpaper = get_string(obj, "wallpaper");
+    appearance = get_string(obj, "appearance", "auto");
     json_object_put(obj);
     return true;
 }

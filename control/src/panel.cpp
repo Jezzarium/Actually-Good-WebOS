@@ -60,21 +60,10 @@ const Section *section(const std::string &title) {
 
 const char *kLgSettings = "com.palm.app.settings";
 
-// Home's blurred wallpaper (home/src/home.cpp saves it), behind the glass over
-// Home. An overlay can't see what's below it, so over other apps the glass is
-// a plain dark colour instead.
-const char *kBackdrop = "/tmp/lgtv-home-backdrop.bmp";
-
-bool inside(Rect r, float x, float y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
-
 // Runs a cell's action from a copy. An action can rebuild its page (a picker
 // rebuilds when its value changes), which destroys the cell's own copy and
 // what it captured while it is still running.
 void run(std::function<void()> action) { action(); }
-
-Color mix(Color a, Color b, float t) {
-    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t};
-}
 
 // White on the dark panel, near-black where the white focus fill is under it.
 Color ink(float lit, float a = 1) { return {1 - 0.9f * lit, 1 - 0.9f * lit, 1 - 0.88f * lit, a}; }
@@ -157,7 +146,6 @@ void Panel::destroy_page(Page &page) {
         destroy(c.label);
         destroy(c.value);
     }
-    destroy(page.title_tex);
 }
 
 void Panel::build(Page &page) {
@@ -482,12 +470,12 @@ void Panel::pop() {
 
 void Panel::load_backdrop() {
     struct stat st;
-    if (stat(kBackdrop, &st) != 0) return;
+    if (stat(shell::kBackdropPath, &st) != 0) return;
     if (st.st_mtim.tv_sec == backdrop_time_.tv_sec && st.st_mtim.tv_nsec == backdrop_time_.tv_nsec) return;
     backdrop_time_ = st.st_mtim;
-    SDL_Surface *s = IMG_Load(kBackdrop);
+    SDL_Surface *s = IMG_Load(shell::kBackdropPath);
     if (!s) {
-        LOG("panel: %s: %s", kBackdrop, IMG_GetError());
+        LOG("panel: %s: %s", shell::kBackdropPath, IMG_GetError());
         return;
     }
     if (SDL_Surface *rgba = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ABGR8888, 0)) {
@@ -655,7 +643,6 @@ void Panel::adjust(Cell &cell, int dir) {
 
 void Panel::key_down(SDL_Keycode key, bool repeat) {
     if (!open_) return;
-    pointer_ = false;
     Page &page = *stack_.back();
     Cell *cell = focused();
     switch (key) {
@@ -708,7 +695,6 @@ Rect Panel::rect() const {
 }
 
 void Panel::pointer_move(float x, float y) {
-    pointer_ = true;
     px_ = x;
     py_ = y;
     if (!open_) return;
@@ -725,7 +711,7 @@ void Panel::pointer_move(float x, float y) {
                 if (has_header(page) && y < pr.y + kPad + kHeaderH) continue;
                 cr.y -= page.scroll.x;
             }
-            if (inside(cr, x, y) && (int(r) != page.row || int(c) != page.col)) set_focus(int(r), int(c));
+            if (cr.contains(x, y) && (int(r) != page.row || int(c) != page.col)) set_focus(int(r), int(c));
         }
     }
 }
@@ -734,11 +720,11 @@ void Panel::pointer_click() {
     if (!open_) return;
     Page &page = *stack_.back();
     Rect pr = rect();
-    if (!inside(pr, px_, py_)) {
+    if (!pr.contains(px_, py_)) {
         if (on_close) on_close();
         return;
     }
-    if (has_header(page) && inside({pr.x + kPad, pr.y + kPad, pr.w - 2 * kPad, kHeaderH}, px_, py_)) {
+    if (has_header(page) && Rect{pr.x + kPad, pr.y + kPad, pr.w - 2 * kPad, kHeaderH}.contains(px_, py_)) {
         pop();
         return;
     }
@@ -747,7 +733,7 @@ void Panel::pointer_click() {
     Rect cr = cell->rect;
     cr.x += pr.x;
     cr.y += pr.y - page.scroll.x;
-    if (!inside(cr, px_, py_)) return;
+    if (!cr.contains(px_, py_)) return;
     if (cell->type == Type::kSlider) {
         const Setting &s = tv_->get(cell->id);
         float fraction = std::clamp((px_ - cr.x) / cr.w, 0.f, 1.f);
@@ -795,16 +781,10 @@ void Panel::show_toast(const std::string &message) {
 void Panel::update(float dt) {
     bool animating = false;
     auto step_unit = [&](Spring &s, float stiff, float damp) {
-        if (s.active(0.0005f, 0.005f)) {
-            animating = true;
-            s.step(dt, stiff, damp, 0.0005f, 0.005f);
-        }
+        if (s.step(dt, stiff, damp)) animating = true;
     };
     auto step_px = [&](Spring &s, float stiff, float damp) {
-        if (s.active(0.05f, 0.5f)) {
-            animating = true;
-            s.step(dt, stiff, damp, 0.05f, 0.5f);
-        }
+        if (s.step(dt, stiff, damp, 0.05f, 0.5f)) animating = true;
     };
 
     step_unit(anim_, kFocusStiffness, kFocusDamping);
@@ -950,10 +930,7 @@ void Panel::render(Painter &p) {
         p.set_backdrop(backdrop_);
         p.glass(pr, kPanelRadius, rgb(0x0b1016, 0.45f), a);
     } else {
-        // Over other apps (or Home before it saved its wallpaper): one solid
-        // dark colour inside a faint rim of light, whatever is behind.
-        p.fill(pr, kPanelRadius, rgb(0xffffff, 0.16f), rgb(0xffffff, 0.06f), a);
-        p.fill(pr.inset(1.5f), kPanelRadius - 1.5f, rgb(0x15191f), rgb(0x15191f), a);
+        p.dark_glass(pr, kPanelRadius, a);
     }
 
     float s = std::clamp(slide_.x, 0.f, 1.f);

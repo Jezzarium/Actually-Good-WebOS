@@ -16,4 +16,4 @@ for i in $(seq 1 120); do
     sleep 0.5
 done
 kill $pid 2>/dev/null; rm -f $P
-[ -n "$ok" ] && echo installed || { tail -2 $L; exit 1; }' < "$pkg"
+[ -n "$ok" ] && { echo installed; rm -f $L; } || { tail -2 $L; exit 1; }' < "$pkg"

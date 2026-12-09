@@ -3,9 +3,9 @@
 // Loaded by surface-manager through the com.webos.surfacemanager.keyFilters
 // config, inserted just before LG's handleHotkeys (appLaunch.js), so earlier
 // filters such as the triple-press AV reset still see the key. Mirrors LG's
-// own Settings case: act on release, and stay out of
-// the way during first-use setup. Unlike LG's, it does not leave the key to
-// YouTube: YouTube answers it by opening LG's own settings. Pressing it again hides the panel: the app
+// own Settings case: act on release, and stay out of the way during first-use
+// setup. Unlike LG's, it does not leave the key to YouTube: YouTube answers it
+// by opening LG's own settings. Pressing it again hides the panel: the app
 // closes itself when launched while open.
 // Any error falls through to LG's handler, so a bug cannot swallow the key.
 

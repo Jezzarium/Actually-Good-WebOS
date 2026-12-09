@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -24,7 +25,6 @@
 
 namespace {
 
-const char *kAppId = "com.lgtvtweaks.home";
 const char *kAppManager = "luna://com.webos.applicationManager/";
 const int kScancodePlay = 450;  // LG remote's Play: not in SDL_webOS.h
 // How long the first frame may wait for the jail mounts (after a reboot) and
@@ -132,11 +132,10 @@ int main(int argc, char **argv) {
     auto mounts = std::make_shared<int>(1);
     uint64_t next_mount_retry = 0;
     std::function<void()> try_jail_mounts;
-    if (luna.connect(kAppId)) {
+    if (luna.connect(shell::kHomeAppId)) {
         const std::string data = kDataDir;
         // The jail mounts last until reboot, so usually the last run made
         // them; the folder's contents only show through the mount.
-        struct stat st;
         // After a reboot, wait for them (briefly) so the layout can be read.
         *mounts = 0;
         try_jail_mounts = [&luna, mounts, &home, &shown, data, &next_mount_retry]() {
@@ -164,6 +163,7 @@ int main(int argc, char **argv) {
                       });
             json_object_put(exec);
         };
+        struct stat st;
         if (stat((data + "/wallpapers").c_str(), &st) == 0) {
             *mounts = 1;
         } else {
@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
                 home.set_status("Couldn't get the app list: " + get_string(reply, "errorText", "no answer"));
                 return;
             }
-            std::vector<App> apps = apps_from_launch_points(reply, kAppId);
+            std::vector<App> apps = apps_from_launch_points(reply, shell::kHomeAppId);
             LOG("home: %zu apps", apps.size());
             home.set_status("No apps found");
             if (apps == shown) return;

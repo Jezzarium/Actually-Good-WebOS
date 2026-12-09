@@ -10,8 +10,15 @@
 // one. Both apps are 32-bit ARM builds of this same struct.
 
 #include <cstdint>
+#include <string>
 
 namespace shell {
+
+// App IDs and shared /tmp paths used by Home, the Control Center and tv/ scripts.
+inline constexpr const char *kHomeAppId = "com.lgtvtweaks.home";
+inline constexpr const char *kControlAppId = "com.lgtvtweaks.control";
+inline constexpr const char *kBackdropPath = "/tmp/lgtv-home-backdrop.bmp";
+inline constexpr const char *kForegroundPath = "/tmp/lgtv-control.foreground";
 
 // Home's requests to the Control Center.
 enum Request : uint8_t { kNoRequest = 0, kOpenPanel, kOpenInputs };
@@ -42,6 +49,20 @@ struct ControlState {
 
 // CLOCK_MONOTONIC in milliseconds: the same clock in every process.
 uint64_t now_ms();
+inline uint64_t since(uint64_t now, uint64_t then) { return now >= then ? now - then : 0; }
+// File mtime in nanoseconds since the epoch, or 0 if it doesn't exist.
+long long mtime_ns(const char *path);
+
+// Tracks the foreground app id written by tv/settings-key to kForegroundPath.
+struct Foreground {
+    long long written = -1;
+    std::string id;
+
+    // Reads the file again if its mtime changed; true if the app id changed.
+    bool update();
+    // No file yet (tv/settings-key starts after Home at boot): Home is first.
+    bool is_home() const { return !written || id == kHomeAppId; }
+};
 
 class State {
 public:

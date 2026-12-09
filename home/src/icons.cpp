@@ -114,15 +114,11 @@ void Icons::load_now(const std::vector<std::string> &paths, int timeout_ms) {
 }
 
 void Icons::upload(Decoded &d) {
+    if (d.rgba.empty()) return;
     Entry &entry = entries_[d.path];
-    if (d.rgba.empty()) {
-        entry.state = State::kFailed;
-    } else {
-        entry.texture = upload_rgba(d.rgba.data(), d.w, d.h, true);
-        entry.has_edge = d.has_edge;
-        entry.edge = d.edge;
-        entry.state = State::kReady;
-    }
+    entry.texture = upload_rgba(d.rgba.data(), d.w, d.h, true);
+    entry.has_edge = d.has_edge;
+    entry.edge = d.edge;
 }
 
 void Icons::worker() {
