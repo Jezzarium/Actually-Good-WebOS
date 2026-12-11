@@ -73,8 +73,18 @@ luna luna://com.webos.settingsservice/setSystemSettings '{"category":"general","
 for app in com.webos.app.home com.webos.app.lgchannels com.webos.app.browser com.webos.app.voice amazon com.webos.app.livetv; do
     luna luna://com.webos.service.preloadmanager/setPreloadPolicy "{\"application\":{\"id\":\"$app\",\"isEnabled\":true}}" >/dev/null
 done
-new=$(without com.webos.applicationManager.keepAliveApps "e == '$HOME_ID'")
-[ -n "$new" ] && luna luna://com.webos.service.config/setConfigs "$new"
+for cfg in com.webos.applicationManager.keepAliveApps com.webos.memorymanager.HomeGroup com.webos.memorymanager.KeepOnLaunchEx; do
+    new=$(without "$cfg" "e in ('$HOME_ID', '$CONTROL_ID')")
+    [ -n "$new" ] && luna luna://com.webos.service.config/setConfigs "$new"
+done
+# Restore LG's 24-hour (1440 min) instant-boot refresh timer and full-home boot reasons.
+luna luna://com.webos.service.config/setConfigs '{"configs":{"com.webos.service.tvpower.instantBootRefreshPeriod":24}}' >/dev/null
+luna luna://com.webos.service.qbd/setResetTime '{"timeMin":1440}' >/dev/null || true
+luna luna://com.webos.service.aos/setResetTime '{"timeMin":1440}' >/dev/null || true
+new=$(without com.webos.service.tvpower.fullHomeBootingPowerOnReasons "e in ('rebootByFault', 'rebootByOnRegular', 'rebootByARRegular')")
+[ -n "$new" ] && luna luna://com.webos.service.config/setConfigs "$new" >/dev/null
+luna luna://com.webos.service.config/setConfigs '{"configs":{"com.webos.applicationManager.restrictedKeepAliveApps":["youtube.leanback.v4","netflix"]}}' >/dev/null
+tv '[ -w /proc/sys/vm/swappiness ] && echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true'
 
 step "removing the apps"
 luna luna://com.webos.applicationManager/launch '{"id":"com.webos.app.home"}'

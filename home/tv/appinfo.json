@@ -13,6 +13,7 @@
   "noSplashOnLaunch": true,
   "spinnerOnLaunch": false,
   "handlesRelaunch": true,
+  "supportQuickStart": true,
   "disableBackHistoryAPI": true,
   "appCategory": [
     "home"

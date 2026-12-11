@@ -55,6 +55,13 @@ insert_handler() {
 }
 
 preload() {
+    # Do not spawn Control Center while the TV is powering off or in standby.
+    power=$(luna-send -n 1 luna://com.webos.service.tvpower/power/getPowerState '{}' </dev/null 2>/dev/null)
+    case "$power" in
+        *'"processing"'*) return 0 ;;
+        *'"state": "Active"'*|*'"state":"Active"'*|*'"state": "Screen Saver"'*|*'"state":"Screen Saver"'*) ;;
+        *) return 0 ;;
+    esac
     luna-send -n 1 luna://com.webos.applicationManager/running '{}' </dev/null 2>/dev/null |
         grep -q "\"id\":\"$APP\"" && return 0
     touch "$MARKER"
@@ -70,8 +77,9 @@ preload() {
         luna-send -i luna://com.webos.applicationManager/getForegroundAppInfo '{"subscribe":true}' \
             </dev/null 2>/dev/null |
         while read -r line; do
-            id=$(printf '%s' "$line" | sed -n 's/.*"appId":"\([^"]*\)".*/\1/p')
-            [ -n "$id" ] && echo "$id" > "$FOREGROUND.tmp" && mv "$FOREGROUND.tmp" "$FOREGROUND"
+            case "$line" in *'"appId":'*) ;; *) continue ;; esac
+            id=$(printf '%s' "$line" | sed -n 's/.*"appId": *"\([^"]*\)".*/\1/p')
+            printf '%s\n' "$id" > "$FOREGROUND.tmp" && mv "$FOREGROUND.tmp" "$FOREGROUND"
         done
         sleep 5
     done &

@@ -62,7 +62,32 @@ constexpr uint64_t kLeavingTime = 3000;
 // that goes nowhere), and the shrink back, until the card is on the tile.
 // The compositor drops the card in the frame Home says the tile is back.
 constexpr uint64_t kTileOpening = 5000, kTileClosing = 700;
-constexpr uint64_t kLaunchDelayMs = 45;
+
+// Background preloading: warm up focused tiles and dock favourites while Home
+// is in front, staying clear of memory pressure so memchute never reclaims apps.
+constexpr uint64_t kFocusPreloadDelayMs = 180;
+constexpr uint64_t kDockWarmInitialMs = 2000;
+constexpr uint64_t kDockWarmStepMs = 2500;
+constexpr uint64_t kPreloadCooldownMs = 30000;
+constexpr int kMinMemFocusPreloadMb = 400;
+constexpr int kMinMemKeyDownPreloadMb = 350;
+constexpr int kMinMemDockWarmMb = 450;
+
+int read_mem_available_mb() {
+    FILE *f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[128];
+    int mb = 0;
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long kb = 0;
+        if (std::sscanf(line, "MemAvailable: %lu kB", &kb) == 1) {
+            mb = int(kb / 1024);
+            break;
+        }
+    }
+    std::fclose(f);
+    return mb;
+}
 
 // Wallpapers: bundled in assets/wallpapers, plus any the user copies here.
 const char *kUserWallpapers = "/var/lib/lgtv-home/wallpapers";
@@ -238,6 +263,16 @@ void Home::set_apps(const std::vector<App> &apps) {
     rebuild_tiles();
 }
 
+void Home::set_app_meta(std::map<std::string, AppMeta> meta) {
+    app_meta_ = std::move(meta);
+    dock_warm_index_ = 0;
+    if (!next_dock_warm_ms_) next_dock_warm_ms_ = shell::now_ms() + kDockWarmInitialMs;
+}
+
+void Home::set_running_apps(std::set<std::string> running) {
+    running_apps_ = std::move(running);
+}
+
 void Home::set_layout_path(const std::string &path) {
     layout_path_ = path;
     if (!layout_.load(path)) layout_ = {};
@@ -393,6 +428,12 @@ void Home::move_focus(int row, int col, int dx, int dy, bool scroll) {
     row_ = row;
     col_ = col;
     if (row == 0) dock_col_ = col;
+    if (row >= 0 && !tiles_.empty()) {
+        focus_settled_at_ms_ = shell::now_ms() + kFocusPreloadDelayMs;
+        focus_preloaded_ = false;
+    } else {
+        focus_preloaded_ = true;
+    }
 
     for (Tile &t : tiles_) t.focus.target = 0;
     if (row != kPill) tiles_[tile_index(row, col)].focus.target = 1;
@@ -431,6 +472,11 @@ void Home::key_down(SDL_Keycode key, bool repeat) {
             holding_ = true;
             held_long_ = hold_pointer_ = false;
             hold_start_ms_ = shell::now_ms();
+            // Start a silent preload while OK is pressed (~180 ms before key_up),
+            // giving a head start without affecting the 600 ms long-press menu.
+            if (row_ >= 0 && !tiles_.empty() && !moving_ && !tile_menu_.open && !settings_.open) {
+                maybe_preload(tiles_[tile_index(row_, col_)].app.id, kMinMemKeyDownPreloadMb);
+            }
         }
         return;
     }
@@ -489,11 +535,8 @@ void Home::activate() {
     } else if (row_ == kPill) {
         request(col_ == Pill::kControl ? shell::kOpenPanel : shell::kOpenInputs);
     } else if (!tiles_.empty()) {
-        // Where the tile is goes out now: the zoom starts over it. The tile
-        // leaves Home, and the launch waits until the compositor shows Home
-        // without it (it shows Home's frames several frames late, and a
-        // running app such as YouTube is in front 50 ms after the launch): it
-        // keeps its picture of Home under the zoom up to date until then.
+        // Hide the tile and dispatch the async Luna launch immediately so SAM
+        // runs in parallel with rendering Home's tile-less frame (~5-16 ms).
         launched_ = tiles_[tile_index(row_, col_)].app.id;
         launches_++;
         tile_closing_ = false;
@@ -501,7 +544,7 @@ void Home::activate() {
         hide_tile(kTileOpening);
         tile_dirty_ = true;
         publish_tile();
-        launch_at_ms_ = shell::now_ms() + kLaunchDelayMs;
+        launch_app(launched_);
     }
 }
 
@@ -599,6 +642,10 @@ void Home::pointer_down() {
     holding_ = hold_pointer_ = true;
     held_long_ = false;
     hold_start_ms_ = shell::now_ms();
+    int row, col;
+    if (!moving_ && !tile_menu_.open && !settings_.open && hit_tile(px_, py_, &row, &col)) {
+        maybe_preload(tiles_[tile_index(row, col)].app.id, kMinMemKeyDownPreloadMb);
+    }
 }
 
 void Home::pointer_up() {
@@ -743,7 +790,7 @@ void Home::request(shell::Request r) {
     // launching it starts it, and it reads the request as it starts.
     uint64_t alive = shared_.control().alive_ms;
     uint64_t now = shell::now_ms();
-    if ((!alive || shell::since(now, alive) > kControlAlive) && on_launch) on_launch(shell::kControlAppId, "");
+    if ((!alive || shell::since(now, alive) > kControlAlive) && on_launch) on_launch(shell::kControlAppId, "", false);
 }
 
 void Home::launch_app(const std::string &app_id) {
@@ -752,7 +799,52 @@ void Home::launch_app(const std::string &app_id) {
     leaving_until_ = shell::now_ms() + kLeavingTime;
     leaving_written_ = shell::mtime_ns(shell::kForegroundPath);
     publish();
-    if (on_launch) on_launch(app_id, "");
+    running_apps_.insert(app_id);
+    bool no_splash = false;
+    auto it = app_meta_.find(app_id);
+    if (it != app_meta_.end()) no_splash = it->second.no_splash;
+    if (on_launch) on_launch(app_id, "", no_splash);
+}
+
+bool Home::maybe_preload(const std::string &app_id, int min_mem_mb) {
+    if (!on_preload || app_id.empty()) return false;
+    auto it = app_meta_.find(app_id);
+    if (it == app_meta_.end() || it->second.preload_mode.empty()) return false;
+    if (running_apps_.count(app_id)) return false;
+    uint64_t now = shell::now_ms();
+    auto pit = preloaded_at_ms_.find(app_id);
+    if (pit != preloaded_at_ms_.end() && shell::since(now, pit->second) < kPreloadCooldownMs) return false;
+    int avail = read_mem_available_mb();
+    if (avail > 0 && avail < min_mem_mb) return false;
+    preloaded_at_ms_[app_id] = now;
+    running_apps_.insert(app_id);
+    LOG("home: preload %s (%s, avail=%dMB)", app_id.c_str(), it->second.preload_mode.c_str(), avail);
+    on_preload(app_id, it->second.preload_mode);
+    return true;
+}
+
+void Home::update_preloads(bool animating) {
+    if (!foreground_home_ || !published_.front || leaving_until_ || moving_ ||
+        tile_menu_.open || settings_.open || tiles_.empty() || app_meta_.empty()) {
+        return;
+    }
+    uint64_t now = shell::now_ms();
+    if (!focus_preloaded_ && row_ >= 0 && now >= focus_settled_at_ms_) {
+        focus_preloaded_ = true;
+        maybe_preload(tiles_[tile_index(row_, col_)].app.id, kMinMemFocusPreloadMb);
+        return;
+    }
+    if (!animating && next_dock_warm_ms_ && now >= next_dock_warm_ms_) {
+        int dock = dock_count();
+        while (dock_warm_index_ < dock) {
+            const std::string &id = tiles_[dock_warm_index_++].app.id;
+            if (maybe_preload(id, kMinMemDockWarmMb)) {
+                next_dock_warm_ms_ = now + kDockWarmStepMs;
+                return;
+            }
+        }
+        next_dock_warm_ms_ = 0;
+    }
 }
 
 bool Home::front() {
@@ -794,7 +886,7 @@ void Home::watch_control() {
         // A launch reaching a copy that is running after all must not open it.
         published_.preload_ms = now;
         publish();
-        on_launch(shell::kControlAppId, R"({"hidden":true})");
+        on_launch(shell::kControlAppId, R"({"hidden":true})", false);
     }
 }
 
@@ -898,14 +990,11 @@ void Home::update(float dt) {
     }
     watch_control();
     publish();
-    if (launch_at_ms_ && shell::now_ms() >= launch_at_ms_) {
-        launch_at_ms_ = 0;
-        if (!launched_.empty()) launch_app(launched_);
-    }
+    update_preloads(animating);
     publish_tile();
     // Don't burn GPU rendering when hidden behind another app (unless we still
-    // need to present the tile-less frame before launching).
-    bool allow_render = foreground_home_ || launch_at_ms_ != 0;
+    // need to present the tile-less frame right after launching).
+    bool allow_render = foreground_home_ || leaving_until_ != 0;
     needs_render_ = allow_render && (animating || dirty_ > 0 || tile_back_);
     if (needs_render_ && dirty_ > 0) dirty_--;
 }
@@ -924,6 +1013,9 @@ void Home::focus_gained() {
     // Force foreground_home_ true until the foreground file catches up, and
     // redraw immediately so the tile-less frame hits the compositor at once.
     foreground_home_ = true;
+    dock_warm_index_ = 0;
+    next_dock_warm_ms_ = shell::now_ms() + kDockWarmInitialMs;
+    if (on_refresh_running) on_refresh_running();
     mark_dirty(2);
 }
 
@@ -995,7 +1087,6 @@ void Home::publish_tile() {
     }
     if (json.empty()) {
         launched_.clear();  // hidden or uninstalled
-        launch_at_ms_ = 0;
     }
     if (json == tile_sent_) return;
     tile_sent_ = json;

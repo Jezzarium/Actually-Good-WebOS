@@ -494,7 +494,19 @@ void Tv::save(const std::string &id, const std::string &value, std::function<voi
     json_object *params = json_object_new_object();
     json_object_object_add(params, "category", json_object_new_string(it->cat.c_str()));
     json_object_object_add(params, "settings", settings);
-    call(kSettings + "setSystemSettings", to_json(params), [done](json_object *) { done(true); }, fail);
+    std::string payload = to_json(params);
+    if (id == "remotePointer") {
+        // Direct calls use an anonymous Luna handle (SDL owns our app name),
+        // which settingsservice broadcasts without a caller; tv/remote-pointer
+        // treats caller-less changes as boot resets and reverts them. Going
+        // through luna-send gives it a real caller so the choice is saved.
+        exec(kSettings + "setSystemSettings", payload, [done](json_object *) { done(true); },
+             [this, payload, done, fail](const std::string &) {
+                 direct(kSettings + "setSystemSettings", payload, [done](json_object *) { done(true); }, fail);
+             });
+        return;
+    }
+    call(kSettings + "setSystemSettings", payload, [done](json_object *) { done(true); }, fail);
 }
 
 void Tv::pump(const std::string &id) {
