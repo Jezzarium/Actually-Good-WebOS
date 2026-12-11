@@ -10,7 +10,12 @@
 # this script follows it. Installed and removed by tv/install.sh and tv/uninstall.sh.
 
 LG=com.webos.app.home
+CONTROL=com.lgtvtweaks.control
 PIDFILE=/tmp/default-home.pid
+# Extend LG's 24-hour instant-boot refresh timer to 30 days (720 h / 43200 min)
+# so the TV stays in fast Always Ready wake instead of forcing a daily ~25-32 s cold boot.
+REFRESH_HOURS=720
+REFRESH_MINS=$((REFRESH_HOURS * 60))
 
 [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null && exit 0
 
@@ -24,6 +29,69 @@ default_home() {
 }
 foreground() {
     luna luna://com.webos.applicationManager/getForegroundAppInfo '{}' | field appId
+}
+
+# Append string entry $2 to JSON string array config $1 if not already present.
+ensure_config_item() {
+    cfg=$1
+    item=$2
+    cur=$(luna luna://com.webos.service.config/getConfigs "{\"configNames\":[\"$cfg\"]}")
+    case "$cur" in
+        *"\"$item\""*) return 0 ;;
+        *"\"$cfg\":["*)
+            new=$(printf '%s' "$cur" | sed -n "s/.*\"$cfg\":\[\([^]]*\)\].*/\1/p")
+            if [ -n "$new" ]; then
+                luna luna://com.webos.service.config/setConfigs "{\"configs\":{\"$cfg\":[$new,\"$item\"]}}" >/dev/null
+            fi
+            ;;
+    esac
+}
+
+# Apply boot-only configd/sysctl tuning (configd persists across Always Ready
+# sleep and only resets on cold boot).
+tune_boot_configs() {
+    home=$(default_home)
+    [ -n "$home" ] && [ "$home" != "$LG" ] || return 0
+    # Avoid forced daily cold reboots (LG defaults to 24 h / 1440 min).
+    # tvpowerd reads configd only at startup, so also update qbd/aos live.
+    luna luna://com.webos.service.config/setConfigs \
+        "{\"configs\":{\"com.webos.service.tvpower.instantBootRefreshPeriod\":$REFRESH_HOURS}}" >/dev/null
+    luna luna://com.webos.service.qbd/setResetTime "{\"timeMin\":$REFRESH_MINS}" >/dev/null
+    luna luna://com.webos.service.aos/setResetTime "{\"timeMin\":$REFRESH_MINS}" >/dev/null
+    # Launch our Home directly even after a fault or periodic refresh reboot
+    # instead of dropping onto black HDMI1 until this script's fallback runs.
+    for reason in rebootByFault rebootByOnRegular rebootByARRegular; do
+        ensure_config_item com.webos.service.tvpower.fullHomeBootingPowerOnReasons "$reason"
+    done
+    # Protect our Home (and Control Center pill/overlay) in memchute so heavy
+    # app launches don't evict them (configd resets setConfigs on reboot).
+    for cfg in com.webos.memorymanager.HomeGroup com.webos.memorymanager.KeepOnLaunchEx; do
+        ensure_config_item "$cfg" "$home"
+        ensure_config_item "$cfg" "$CONTROL"
+    done
+    # Keep the user's dock apps (first 6 in layout.json) in restrictedKeepAliveApps
+    # so memchute doesn't evict warm/preloaded favourites on every switch.
+    if [ -f /var/lib/lgtv-home/layout.json ]; then
+        dock_list=$(awk '/"order"/ { in_order=1; next }
+             in_order && /\]/ { exit }
+             in_order && /"/ {
+                 sub(/^[^"]*"/, ""); sub(/".*$/, "")
+                 n++; if (n <= 6) print
+             }' /var/lib/lgtv-home/layout.json)
+        rka_json=""
+        for app in youtube.leanback.v4 netflix $dock_list; do
+            case ",$rka_json," in
+                *",\"$app\","*) ;;
+                *) rka_json="${rka_json:+$rka_json,}\"$app\"" ;;
+            esac
+        done
+        if [ -n "$rka_json" ]; then
+            luna luna://com.webos.service.config/setConfigs \
+                "{\"configs\":{\"com.webos.applicationManager.restrictedKeepAliveApps\":[$rka_json]}}" >/dev/null
+        fi
+    fi
+    # Keep warm/preloaded app pages in RAM instead of eagerly swapping to f2io eMMC.
+    [ -w /proc/sys/vm/swappiness ] && echo 40 > /proc/sys/vm/swappiness 2>/dev/null || true
 }
 
 evict_lg_home() {
@@ -45,7 +113,7 @@ open_home() {
     for i in 1 2 3 4 5 6 7 8 9 10; do
         fg=$(foreground)
         if [ "$fg" = "$home" ]; then
-            sleep 2
+            sleep 1
             fg=$(foreground)
             [ "$fg" = "$home" ] && break
         fi
@@ -53,7 +121,7 @@ open_home() {
         case "$fg" in
             ""|"$LG"|com.webos.app.hdmi*|com.webos.app.livetv|com.webos.app.externalinput.*)
                 luna luna://com.webos.applicationManager/launch "{\"id\":\"$home\"}" >/dev/null
-                sleep 2
+                sleep 1
                 ;;
             *)
                 # A user app is in front; do not interrupt it.
@@ -65,7 +133,16 @@ open_home() {
 }
 
 (
-    sleep 20
+    # Wait for configd/applicationManager to come up rather than a fixed 20 s
+    # delay, so a fault-reboot fallback opens Home promptly.
+    if [ -z "$NO_BOOT_OPEN" ]; then
+        sleep 3
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            [ -n "$(default_home)" ] && break
+            sleep 1
+        done
+    fi
+    tune_boot_configs
     # NO_BOOT_OPEN=1: started by hand while the TV is in use; only evict LG Home.
     if [ -n "$NO_BOOT_OPEN" ]; then evict_lg_home; else open_home; fi
     while :; do

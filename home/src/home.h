@@ -27,6 +27,8 @@
 #include <SDL.h>
 
 #include <functional>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -50,11 +52,15 @@ public:
     void render(Painter &p);
     bool needs_render() const { return needs_render_; }
     bool is_foreground() const { return foreground_home_; }
-    bool has_urgent_timer() const { return launch_at_ms_ != 0 || tile_left_out_ || (holding_ && !held_long_); }
+    bool has_urgent_timer() const { return tile_left_out_ || (holding_ && !held_long_); }
     void mark_dirty(int frames = 2) { dirty_ = std::max(dirty_, frames); }
 
     // All of LG's launch points; the layout decides order and what is hidden.
     void set_apps(const std::vector<App> &apps);
+    // Launch and preload metadata from applicationManager/listApps.
+    void set_app_meta(std::map<std::string, AppMeta> meta);
+    // Currently running app ids from applicationManager/running.
+    void set_running_apps(std::set<std::string> running);
     // Shown in the empty dock while there are no apps: why (empty: nothing).
     void set_status(const std::string &message);
     // Where the layout is saved (empty: nowhere yet); loads it and its
@@ -64,7 +70,12 @@ public:
     void load_icons_now(int timeout_ms);
 
     // Apps, and the Control Center when it isn't running. params: JSON, or empty.
-    std::function<void(const std::string &app_id, const std::string &params)> on_launch;
+    // no_splash: skip LG's splash screen (Transitions.qml covers it).
+    std::function<void(const std::string &app_id, const std::string &params, bool no_splash)> on_launch;
+    // Silent background preload of an app using a verified safe preload mode.
+    std::function<void(const std::string &app_id, const std::string &preload_mode)> on_preload;
+    // Ask main.cpp to refresh the running app list from applicationManager/running.
+    std::function<void()> on_refresh_running;
     // The tile of the app last opened from Home, as JSON (empty once it is
     // gone): where it sits and how it looks, for tv/Transitions.qml, which
     // zooms it to full screen as the app opens and shrinks the app back into
@@ -161,6 +172,8 @@ private:
     // The Control Center: what Home publishes for it and asks of it.
     void request(shell::Request r);
     void launch_app(const std::string &app_id);
+    bool maybe_preload(const std::string &app_id, int min_mem_mb);
+    void update_preloads(bool animating);
     void watch_control();  // its requests, its pointer over the pill, whether it runs
     void publish();
     bool front();          // whether Home is the app in front
@@ -207,14 +220,22 @@ private:
     std::string tile_sent_;   // what on_tile last sent
     bool tile_dirty_ = false;
     uint64_t tile_hidden_until_ = 0;
-    uint64_t launch_at_ms_ = 0;   // delayed launch: lets the compositor see Home without the tile
-    bool tile_left_out_ = false;  // in the frame being drawn
-    bool tile_closing_ = false;   // left out for the shrink back (not opening)
+    bool tile_left_out_ = false;   // in the frame being drawn
+    bool tile_closing_ = false;    // left out for the shrink back (not opening)
     bool tile_interrupted_ = false;  // user moved focus/scrolled during closing
-    bool tile_back_ = false;      // the last frame drew it again: say so
+    bool tile_back_ = false;       // the last frame drew it again: say so
     int tile_backs_ = 0;
-    int dirty_ = 3;               // frames to render even when springs are settled
+    int dirty_ = 3;                // frames to render even when springs are settled
     bool needs_render_ = true;
+
+    // Speculative background preloading.
+    std::map<std::string, AppMeta> app_meta_;
+    std::set<std::string> running_apps_;
+    std::map<std::string, uint64_t> preloaded_at_ms_;
+    uint64_t focus_settled_at_ms_ = 0;
+    bool focus_preloaded_ = true;
+    int dock_warm_index_ = 0;
+    uint64_t next_dock_warm_ms_ = 0;
 
     Menu tile_menu_;  // Move, Hide
     Menu settings_;

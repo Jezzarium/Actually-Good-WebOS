@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 
 #include <sys/stat.h>
@@ -196,22 +197,47 @@ int main(int argc, char **argv) {
             save_apps(data + "/apps.json", apps);
             home.set_apps(apps);
         };
+        auto refresh_meta = [&luna, &home]() {
+            luna.call(std::string(kAppManager) + "listApps", "{}", [&home](json_object *reply) {
+                home.set_app_meta(app_meta_from_list_apps(reply));
+            });
+        };
+        auto refresh_running = [&luna, &home]() {
+            luna.call(std::string(kAppManager) + "running", "{}", [&home](json_object *reply) {
+                json_object *list;
+                if (!json_object_object_get_ex(reply, "running", &list) ||
+                    !json_object_is_type(list, json_type_array)) {
+                    return;
+                }
+                std::set<std::string> ids;
+                for (size_t i = 0; i < json_object_array_length(list); i++) {
+                    std::string id = get_string(json_object_array_get_idx(list, i), "id");
+                    if (!id.empty()) ids.insert(std::move(id));
+                }
+                home.set_running_apps(std::move(ids));
+            });
+        };
+        refresh_meta();
+        refresh_running();
+
         // The first reply has the list; later ones describe one change, so
         // fetch the whole list again rather than patching it.
         luna.subscribe(std::string(kAppManager) + "listLaunchPoints", R"({"subscribe":true})",
-                       [&luna, show](json_object *reply) {
+                       [&luna, show, refresh_meta](json_object *reply) {
                            json_object *change;
                            if (json_object_object_get_ex(reply, "change", &change)) {
                                luna.call(std::string(kAppManager) + "listLaunchPoints", "{}", show);
+                               refresh_meta();
                            } else {
                                show(reply);
                            }
                        });
 
-        home.on_launch = [&luna](const std::string &id, const std::string &app_params) {
-            LOG("home: launch %s %s", id.c_str(), app_params.c_str());
+        home.on_launch = [&luna](const std::string &id, const std::string &app_params, bool no_splash) {
+            LOG("home: launch %s %s%s", id.c_str(), app_params.c_str(), no_splash ? " [noSplash]" : "");
             json_object *params = json_object_new_object();
             json_object_object_add(params, "id", json_object_new_string(id.c_str()));
+            if (no_splash) json_object_object_add(params, "noSplash", json_object_new_boolean(true));
             if (!app_params.empty()) json_object_object_add(params, "params", json_tokener_parse(app_params.c_str()));
             luna.call(std::string(kAppManager) + "launch", json_object_to_json_string(params),
                       [id](json_object *reply) {
@@ -221,6 +247,20 @@ int main(int argc, char **argv) {
                       });
             json_object_put(params);
         };
+        home.on_preload = [&luna](const std::string &id, const std::string &mode) {
+            json_object *params = json_object_new_object();
+            json_object_object_add(params, "id", json_object_new_string(id.c_str()));
+            json_object_object_add(params, "preload", json_object_new_string(mode.c_str()));
+            json_object_object_add(params, "noSplash", json_object_new_boolean(true));
+            luna.call(std::string(kAppManager) + "launch", json_object_to_json_string(params),
+                      [id](json_object *reply) {
+                          if (!get_bool(reply, "returnValue")) {
+                              LOG("home: preload %s: %s", id.c_str(), json_object_to_json_string(reply));
+                          }
+                      });
+            json_object_put(params);
+        };
+        home.on_refresh_running = refresh_running;
         home.on_tile = [window](const std::string &json) {
             if (!lg_sdl::set_property(window, "lgtvLaunch", json.c_str())) LOG("home: can't set window properties");
         };

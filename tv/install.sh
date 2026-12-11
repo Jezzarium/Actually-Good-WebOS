@@ -9,8 +9,9 @@
 # e.g. to update the apps. Removes the web Quick Settings (an earlier version) the
 # Control Center replaces. Undo with tv/uninstall.sh.
 #
-#   --trim-preloads  also install tv/trim-preloads (stops LG preloading unused apps)
-#   --no-build       install the .ipk files already in home/build and control/build
+#   --trim-preloads     (default) install tv/trim-preloads (stops LG preloading unused non-dock apps)
+#   --no-trim-preloads  skip installing tv/trim-preloads
+#   --no-build          install the .ipk files already in home/build and control/build
 # Environment: LGTV_HOST, the ssh host of the TV (default lgtv, logged in as root).
 set -e
 cd "$(dirname "$0")/.."
@@ -18,12 +19,13 @@ HOST=${LGTV_HOST:-lgtv}
 HOME_ID=com.lgtvtweaks.home
 CONTROL_ID=com.lgtvtweaks.control
 OLD_SETTINGS_ID=com.lgtvtweaks.settings  # the web Quick Settings
-build=1 trim=
+build=1 trim=1
 for arg; do
     case "$arg" in
         --trim-preloads) trim=1 ;;
+        --no-trim-preloads) trim= ;;
         --no-build) build= ;;
-        *) echo "usage: $0 [--trim-preloads] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--trim-preloads|--no-trim-preloads] [--no-build]" >&2; exit 2 ;;
     esac
 done
 
@@ -106,19 +108,55 @@ luna luna://com.webos.settingsservice/setSystemSettings '{"category":"general","
 luna luna://com.webos.service.applicationmanager/setDefaultApp "{\"category\":\"home\",\"appId\":\"$HOME_ID\"}"
 
 step "keep Home resident"
-NAME=com.webos.applicationManager.keepAliveApps
-cur=$(luna luna://com.webos.service.config/getConfigs "{\"configNames\":[\"$NAME\"]}")
-new=$(printf '%s' "$cur" | python3 -I -c '
+for NAME in com.webos.applicationManager.keepAliveApps com.webos.memorymanager.HomeGroup com.webos.memorymanager.KeepOnLaunchEx; do
+    cur=$(luna luna://com.webos.service.config/getConfigs "{\"configNames\":[\"$NAME\"]}")
+    extra="$HOME_ID"
+    [ "$NAME" != com.webos.applicationManager.keepAliveApps ] && extra="$HOME_ID $CONTROL_ID"
+    new=$(printf '%s' "$cur" | python3 -I -c '
 import json, sys
-name, app = sys.argv[1:]
+name, *wanted = sys.argv[1:]
 data = json.load(sys.stdin)
 apps = data.get("configs", {}).get(name)
 if not isinstance(apps, list):
     sys.exit("unexpected getConfigs reply for " + name)
-if app not in apps:
-    print(json.dumps({"configs": {name: apps + [app]}}, separators=(",", ":")))
-' "$NAME" "$HOME_ID")
-if [ -n "$new" ]; then luna luna://com.webos.service.config/setConfigs "$new"; else echo already; fi
+added = [a for a in wanted if a not in apps]
+if added:
+    print(json.dumps({"configs": {name: apps + added}}, separators=(",", ":")))
+' "$NAME" $extra)
+    if [ -n "$new" ]; then luna luna://com.webos.service.config/setConfigs "$new"; else echo "$NAME: already"; fi
+done
+# Extend LG's 24-hour instant-boot refresh timer to 30 days (720 h / 43200 min)
+# and let bootd open our Home directly even after a fault/refresh reboot.
+luna luna://com.webos.service.config/setConfigs '{"configs":{"com.webos.service.tvpower.instantBootRefreshPeriod":720}}' >/dev/null
+luna luna://com.webos.service.qbd/setResetTime '{"timeMin":43200}' >/dev/null || true
+luna luna://com.webos.service.aos/setResetTime '{"timeMin":43200}' >/dev/null || true
+cur=$(luna luna://com.webos.service.config/getConfigs '{"configNames":["com.webos.service.tvpower.fullHomeBootingPowerOnReasons"]}')
+new=$(printf '%s' "$cur" | python3 -I -c '
+import json, sys
+name = "com.webos.service.tvpower.fullHomeBootingPowerOnReasons"
+reasons = json.load(sys.stdin).get("configs", {}).get(name)
+if isinstance(reasons, list):
+    added = [r for r in ("rebootByFault", "rebootByOnRegular", "rebootByARRegular") if r not in reasons]
+    if added:
+        print(json.dumps({"configs": {name: reasons + added}}, separators=(",", ":")))
+')
+[ -n "$new" ] && luna luna://com.webos.service.config/setConfigs "$new" >/dev/null
+# Keep the user's dock apps warm across switches and reduce eager swapping to f2io eMMC.
+tv 'if [ -f /var/lib/lgtv-home/layout.json ]; then
+    dock=$(awk "/\"order\"/ { in_order=1; next }
+         in_order && /\]/ { exit }
+         in_order && /\"/ { sub(/^[^\"]*\"/, \"\"); sub(/\".*$/, \"\"); n++; if (n <= 6) print }" /var/lib/lgtv-home/layout.json)
+    rka=""
+    for app in youtube.leanback.v4 netflix $dock; do
+        case ",$rka," in
+            *",\"$app\","*) ;;
+            *) rka="${rka:+$rka,}\"$app\"" ;;
+        esac
+    done
+    [ -n "$rka" ] && luna-send -n 1 luna://com.webos.service.config/setConfigs \
+        "{\"configs\":{\"com.webos.applicationManager.restrictedKeepAliveApps\":[$rka]}}" </dev/null >/dev/null
+fi
+[ -w /proc/sys/vm/swappiness ] && echo 40 > /proc/sys/vm/swappiness 2>/dev/null || true'
 
 # Drop existing key filter entries so settings-key re-inserts them and
 # surface-manager reloads updated settingskey.js / transitions.js / Transitions.qml.
