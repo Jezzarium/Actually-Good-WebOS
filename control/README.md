@@ -27,7 +27,7 @@ directly to webOS's public platform APIs:
 | Window properties | `wl_webos_shell_surface_set_property` (`libwayland-webos-client`) | Sets `_WEBOS_WINDOW_TYPE` (overlay), `windowPosX` (on or off screen), `needFocus` (take or give back the remote), `keepWindowOnAppSwitch`, and Home's transition properties. |
 | SAM relaunches | `luna://com.webos.applicationManager/registerNativeApp` (`common/luna.cpp`) | Receives `relaunch` (Settings key pressed again) and `close` lifecycle events directly over Luna, ignoring `hidden:true` preload relaunches. |
 | Input region | `wl_surface_set_input_region` (`libwayland-client`) | Over Home the window covers the screen but only takes the Magic Remote pointer over the pill, the whole screen while the panel is open, or nothing. |
-| Magic Remote cursor | `wl_pointer_set_cursor(..., nullptr, 255, 255)` | webOS LSM's built-in convention for the native system arrow cursor. |
+| Magic Remote cursor | `wl_pointer_set_cursor(..., cursor_surface, 255, 255)` | webOS LSM's built-in convention for the native system arrow cursor (requires a non-null `wl_surface` so `QWaylandPointerPrivate` preserves the `(255, 255)` hotspot). |
 
 Because this uses only public Wayland/EGL/Luna protocols (no `libSDL2` struct offsets or firmware
 byte checks), it isn't tied to webOS 10.3.1's `libSDL2` build.

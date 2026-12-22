@@ -142,6 +142,7 @@ struct Window::Impl {
     std::vector<Seat *> seats;
     wl_webos_shell *webos_shell = nullptr;
     wl_surface *surface = nullptr;
+    wl_surface *cursor_surface = nullptr;
     wl_webos_shell_surface *shell_surface = nullptr;
     wl_egl_window *egl_window = nullptr;
 
@@ -340,9 +341,12 @@ struct Window::Impl {
     static void ptr_enter(void *data, wl_pointer *pointer, uint32_t serial, wl_surface *, wl_fixed_t sx,
                           wl_fixed_t sy) {
         auto *self = static_cast<Impl *>(data);
-        // webOS LSM convention: hotspot (255, 255) with null surface selects the
-        // compositor's native Magic Remote arrow cursor.
-        wl_pointer_set_cursor(pointer, serial, nullptr, 255, 255);
+        // webOS LSM convention: hotspot (255, 255) on a non-null cursor surface
+        // selects Qt::ArrowCursor (native Magic Remote pointer). Passing a null
+        // surface makes QWaylandPointerPrivate zero the hotspot and hide it.
+        if (self->cursor_surface) {
+            wl_pointer_set_cursor(pointer, serial, self->cursor_surface, 255, 255);
+        }
         self->pointer_x = float(wl_fixed_to_double(sx));
         self->pointer_y = float(wl_fixed_to_double(sy));
         Event e;
@@ -556,6 +560,7 @@ bool Window::create(const WindowOptions &opts) {
         LOG("window: wl_compositor_create_surface failed");
         return false;
     }
+    impl_->cursor_surface = wl_compositor_create_surface(impl_->compositor);
     impl_->shell_surface = wl_webos_shell_get_shell_surface(impl_->webos_shell, impl_->surface);
     if (!impl_->shell_surface) {
         LOG("window: wl_webos_shell_get_shell_surface failed");
@@ -663,6 +668,7 @@ void Window::destroy() {
 
     if (impl_->egl_window) wl_egl_window_destroy(impl_->egl_window);
     if (impl_->shell_surface) wl_webos_shell_surface_destroy(impl_->shell_surface);
+    if (impl_->cursor_surface) wl_surface_destroy(impl_->cursor_surface);
     if (impl_->surface) wl_surface_destroy(impl_->surface);
     for (Impl::Seat *s : impl_->seats) {
         if (s->keyboard) wl_keyboard_destroy(s->keyboard);
@@ -681,6 +687,7 @@ void Window::destroy() {
 
     impl_->egl_window = nullptr;
     impl_->shell_surface = nullptr;
+    impl_->cursor_surface = nullptr;
     impl_->surface = nullptr;
     impl_->webos_shell = nullptr;
     impl_->compositor = nullptr;
