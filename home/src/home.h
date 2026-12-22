@@ -212,6 +212,7 @@ private:
     uint64_t preloaded_ms_ = 0;         // when Home last loaded it
     shell::Foreground fg_;              // the app in front, from /tmp/lgtv-control.foreground
     bool foreground_home_ = true;
+    bool focused_ = true;               // false while another app or overlay (e.g. LG Settings) has focus
     uint64_t leaving_until_ = 0;        // an app was just launched: the pill goes before LG switches
     long long leaving_written_ = 0;
 

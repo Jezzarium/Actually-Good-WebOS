@@ -27,11 +27,15 @@ Host lgtv
 You also need the toolchain for the native apps (see [Home screen](#home-screen-home)). Then:
 
 ```sh
-tv/install.sh                  # build and install both apps, make Home the TV's home, add the boot scripts
+tv/install.sh                  # build and install both apps, keep Home resident, add the boot scripts
 tv/install.sh --trim-preloads  # also stop LG preloading apps you don't use
 tv/uninstall.sh                # give everything back to LG and remove both apps
 tv/uninstall.sh --purge        # also delete the home screen's layout and wallpapers
 ```
+
+Default-Home selection, boot persistence, Back → Exit (`idleApp`), and keeping LG Home out of RAM
+are handled by [Home Chooser](https://github.com/webosbrew/home-chooser) (`org.webosbrew.homechooser`).
+Install Home Chooser from Homebrew Channel, open it once, and select **Home**.
 
 Running `install.sh` again updates the apps; `--no-build` installs the packages already built.
 `LGTV_HOST` picks another ssh host. The sections below describe each piece and how to do it by hand.
@@ -99,30 +103,18 @@ cd home
 tools/key.sh -c /tmp/cap.png DOWN    # press remote keys over ssh and capture the screen
 ```
 
-Install it, then make it the default home and keep it resident:
+Install it, then select **Home** in [Home Chooser](https://github.com/webosbrew/home-chooser)
+(`org.webosbrew.homechooser`, installed from Homebrew Channel) to make it the default Home app
+(Home button, power-on, and Back → Exit):
 
 ```sh
 ssh lgtv 'cat > /tmp/home.ipk && luna-send -n 1 luna://com.webos.appInstallService/dev/install \
   "{\"id\":\"com.lgtvtweaks.home\",\"ipkUrl\":\"/tmp/home.ipk\"}" </dev/null' \
   < home/build/com.lgtvtweaks.home_*_all.ipk
-ssh lgtv 'luna-send -n 1 luna://com.webos.service.applicationmanager/setDefaultApp \
-  "{\"category\":\"home\",\"appId\":\"com.lgtvtweaks.home\"}" </dev/null'
 ```
 
 For keep-alive, add `com.lgtvtweaks.home` to `com.webos.applicationManager.keepAliveApps` with
 `com.webos.service.config/setConfigs` (the original list is in `tv/keepAlive_before.json`).
-
-To have the TV open it at power-on, with no LG Home or last input first: with
-`general/homeAutoLaunch` on, bootd launches the *system profile's* home app (not the Home
-button's default), which is `com.webos.app.home` from the factory. `tv/home-profile.json`
-overrides it in the profile service's override folder, and persists across reboots:
-
-```sh
-ssh lgtv 'cat > /var/webos-profile/override/lgtvtweaks_profile.json && \
-  luna-send -n 1 luna://com.webos.service.systemprofile/debug/rescan "{}" </dev/null && \
-  luna-send -n 1 luna://com.webos.settingsservice/setSystemSettings \
-  "{\"category\":\"general\",\"settings\":{\"homeAutoLaunch\":\"on\"}}" </dev/null' < tv/home-profile.json
-```
 
 See [`home/PLAN.md`](home/PLAN.md) for how it works on the TV (the app sandbox, Luna, why not
 Flutter) and what is left to do.
@@ -134,8 +126,7 @@ Copied to `/var/lib/webosbrew/init.d/` on the TV, where the Homebrew Channel run
 | Script | What it does |
 |---|---|
 | `transitions.js` + `Transitions.qml` | tvOS-style app transitions, drawn inside surface-manager: opening an app from a Home tile grows the tile to full screen, and going back Home shrinks the app into its tile. Put at the front of the key filter list by `settings-key`. See [App transitions](#app-transitions). |
-| `settings-key` + `settingskey.js` | Adds a key handler to surface-manager (`com.webos.surfacemanager.keyFilters`) so the Settings button opens the Control Center. Loads that app hidden at boot (the TV may boot into an input, and the button must be instant there too) and again after an app switch if it was closed, and writes the foreground app's id to `/tmp/lgtv-control.foreground` for it. No system files are patched. |
-| `default-home` | Opens the default Home app at power-on if the TV didn't (see [Home screen](#home-screen-home)) and keeps LG's home out of memory while something else is the default. |
+| `settings-key` + `settingskey.js` | Adds a key handler to surface-manager (`com.webos.surfacemanager.keyFilters`) so the Settings button opens the Control Center. Loads that app hidden at boot (the TV may boot into an input, and the button must be instant there too) and again after an app switch if it was closed (skipping whenever another overlay like LG Settings or Home Chooser is open), and writes the foreground app's id to `/tmp/lgtv-control.foreground` for it. No system files are patched. |
 | `remote-pointer` | Keeps the Remote pointer switch where it was last set. LG turns the Magic Remote pointer back on at every boot (it allows turning it off only in Easy Mode); this remembers the last choice in `/var/lib/lgtv-tweaks/remote-pointer` and puts it back. |
 | `trim-preloads` | Stops LG's preload manager keeping unused apps (browser, voice, Prime Video, Netflix, Live TV, LG Channels) in memory, at boot and after every wake. |
 
@@ -162,15 +153,13 @@ a soft start, a fast middle and a long, gentle settle, with a hint of bounce as 
 
 ## Known issues
 
-- **Quitting an app opens LG's home, not this one.** When an app quits itself (Back, then
-  "Exit" in its dialog) or is closed, the app manager brings up LG Home (`com.webos.app.home`),
-  which starts cold: about 1.5 s of black, then LG's launcher. The Home button still opens this
-  Home. Because of this the shrink back into the tile only plays with the Home key, never after
-  quitting with Back (`Transitions.qml` handles that case, but it can't happen yet).
 - **A small hitch at the start of an opening.** LG's own work switching apps holds up the
   compositor for about 50 ms in the fastest part of the zoom.
 
-`tv/uninstall.sh` undoes all of `tv/install.sh`: the Settings button, Home and power-on, the keep-alive list, the preloads `default-home` and `trim-preloads` turned off, the boot scripts and both apps. It edits the TV's current lists rather than restoring old copies; `tv/*_before.json` are LG's originals, for reference.
+`tv/uninstall.sh` undoes all of `tv/install.sh`: the Settings button, keep-alive list, the
+preloads `trim-preloads` turned off, the boot scripts and both apps (Home Chooser restores LG Home
+automatically when `com.lgtvtweaks.home` is removed). It edits the TV's current lists rather than
+restoring old copies; `tv/*_before.json` are LG's originals, for reference.
 
 ## Notes for working on the TV
 

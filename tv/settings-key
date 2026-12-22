@@ -54,6 +54,19 @@ insert_handler() {
     return 0
 }
 
+has_other_overlay() {
+    fg=$(luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{"extraInfo":true}' </dev/null 2>/dev/null)
+    case "$fg" in
+        *'"_WEBOS_WINDOW_TYPE_OVERLAY"'*)
+            case "$fg" in
+                *"\"appId\":\"$APP\""*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
 preload() {
     # Do not spawn Control Center while the TV is powering off or in standby.
     power=$(luna-send -n 1 luna://com.webos.service.tvpower/power/getPowerState '{}' </dev/null 2>/dev/null)
@@ -62,6 +75,9 @@ preload() {
         *'"state": "Active"'*|*'"state":"Active"'*|*'"state": "Screen Saver"'*|*'"state":"Screen Saver"'*) ;;
         *) return 0 ;;
     esac
+    # Never launch our overlay while another overlay (LG Settings, Home Chooser,
+    # etc.) is on screen — webOS allows only one overlay at a time and would close it.
+    has_other_overlay && return 0
     luna-send -n 1 luna://com.webos.applicationManager/running '{}' </dev/null 2>/dev/null |
         grep -q "\"id\":\"$APP\"" && return 0
     touch "$MARKER"
@@ -91,11 +107,14 @@ preload() {
     # The native app starts in well under a second; no need to wait for boot to settle.
     preload
     while :; do
-        # extraInfo: overlays too, such as LG's settings opening over an app.
+        # extraInfo: overlays too, so we notice when another overlay closes and
+        # reload Control Center only once no other overlay is on screen.
         luna-send -i luna://com.webos.applicationManager/getForegroundAppInfo '{"subscribe":true,"extraInfo":true}' \
             </dev/null 2>/dev/null |
         while read -r line; do
             case "$line" in *'"appId"'*) ;; *) continue ;; esac
+            # Another overlay (LG Settings, Home Chooser, etc.) is open: stay out of its way.
+            case "$line" in *'"_WEBOS_WINDOW_TYPE_OVERLAY"'*) continue ;; esac
             # Give a Control Center being closed by the switch time to go.
             sleep 3
             preload

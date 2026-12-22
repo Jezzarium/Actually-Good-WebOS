@@ -1,22 +1,21 @@
-// The home screen app: a full-screen GLES2 window on the TV (LG's SDL port,
-// Wayland underneath), or a 1920x1080 window on a desktop for development.
+// The home screen app: a full-screen GLES2 window on the TV (direct Wayland +
+// EGL + wl_webos_shell, no LG SDL hooks), or an SDL2 1920x1080 window on a
+// desktop for development.
 
 #include "fonts.h"
 #include "gfx.h"
 #include "home.h"
-#include "lg_sdl.h"
 #include "log.h"
 #include "luna.h"
+#include "window.h"
 
-#include <SDL.h>
 #include <SDL_image.h>
 #include <SDL_ttf.h>
-#ifdef LGTV_WEBOS
-#include <SDL_webOS.h>
-#endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <set>
@@ -27,10 +26,9 @@
 namespace {
 
 const char *kAppManager = "luna://com.webos.applicationManager/";
-const int kScancodePlay = 450;  // LG remote's Play: not in SDL_webOS.h
 // How long the first frame may wait for the jail mounts (after a reboot) and
 // for icons to decode.
-const Uint32 kMountTimeoutMs = 3000;
+const uint64_t kMountTimeoutMs = 3000;
 const int kIconsTimeoutMs = 1000;
 
 // The app manager runs developer apps chrooted in /var/palm/jail/<id>, where
@@ -51,24 +49,21 @@ const char *kJailMounts =
     "mkdir -p $D/wallpapers $J$D && chown -R 6067:5000 $D && "  // the jail's prisoner:jailer
     "{ grep -q \" $J$D \" /proc/mounts || { mount --bind $D $J$D && mount --make-rslave $J$D; }; }";
 
-#ifdef LGTV_WEBOS
-const Uint32 kWindowFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN;
-#else
-const Uint32 kWindowFlags = SDL_WINDOW_OPENGL;
-#endif
-
 // Wallpapers and other assets: next to bin/ in the installed app, the source
 // tree in a desktop build. HOME_ASSETS overrides both.
 std::string assets_dir() {
     if (const char *env = std::getenv("HOME_ASSETS")) return env;
 #ifdef LGTV_WEBOS
-    char *base = SDL_GetBasePath();  // .../bin/
-    std::string dir = std::string(base ? base : "./") + "../assets";
-    SDL_free(base);
-    return dir;
+    return app::exe_dir() + "../assets";
 #else
     return HOME_SOURCE_DIR "/assets";
 #endif
+}
+
+std::string lifecycle_event(json_object *reply) {
+    std::string ev = get_string(reply, "event");
+    if (ev.empty()) ev = get_string(reply, "message");
+    return ev;
 }
 
 }  // namespace
@@ -79,40 +74,53 @@ int main(int argc, char **argv) {
         std::setvbuf(stderr, nullptr, _IONBF, 0);  // freopen makes it fully buffered
     }
 
-    // Back and Exit come to us instead of LG's "exit the app?" dialog: a home
-    // screen never exits.
-    SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
-    SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0 || TTF_Init() != 0 ||
+    bool running = true;
+    Luna luna;
+    bool has_luna = luna.connect(shell::kHomeAppId);
+
+    app::Window window;
+    if (has_luna) {
+        const char *reg_method =
+            (argc > 1 && std::strstr(argv[1], "\"registerApp\"")) ? "registerApp" : "registerNativeApp";
+        luna.subscribe(std::string(kAppManager) + reg_method, R"({"subscribe":true})",
+                       [&window, &running, reg_method](json_object *reply) {
+                           std::string ev = lifecycle_event(reply);
+                           if (ev == "relaunch") {
+                               window.set_fullscreen();
+                           } else if (ev == "close") {
+                               running = false;
+                           } else if (!get_bool(reply, "returnValue", true)) {
+                               LOG("home: %s: %s", reg_method, json_object_to_json_string(reply));
+                           }
+                       });
+    }
+
+    if (TTF_Init() != 0 ||
         (IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG) & (IMG_INIT_JPG | IMG_INIT_PNG)) != (IMG_INIT_JPG | IMG_INIT_PNG)) {
-        LOG("init: %s", SDL_GetError());
+        LOG("init: TTF/IMG init failed");
         return 1;
     }
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 
-    SDL_Window *window = SDL_CreateWindow("Home", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-                                          1920, 1080, kWindowFlags);
-    if (!window) {
-        LOG("SDL_CreateWindow: %s", SDL_GetError());
+    app::WindowOptions opts;
+    opts.app_id = shell::kHomeAppId;
+    opts.title = "Home";
+    opts.width = 1920;
+    opts.height = 1080;
+    opts.overlay = false;
+    opts.alpha = false;
+    opts.back_exit_keys = true;
+    if (!window.create(opts)) {
+        LOG("init: Window::create failed");
         return 1;
     }
-    SDL_GLContext gl = SDL_GL_CreateContext(window);
-    if (!gl) {
-        LOG("SDL_GL_CreateContext: %s", SDL_GetError());
-        return 1;
-    }
-    SDL_GL_SetSwapInterval(1);
 
-    int w, h;
-    SDL_GL_GetDrawableSize(window, &w, &h);
+    int w = 0, h = 0;
+    window.drawable_size(&w, &h);
     LOG("home: drawable %dx%d, %s", w, h, reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
 
     const std::string font = std::getenv("HOME_FONT") ? std::getenv("HOME_FONT")
                                                       : fonts::ui(assets_dir(), fonts::Weight::Semibold);
-    const Uint64 freq = SDL_GetPerformanceFrequency();
-    Uint64 t0 = SDL_GetPerformanceCounter();
+    const uint64_t t0 = app::monotonic_ns();
     Painter painter;
     Home home;
     if (!painter.init(w, h) || !home.init(w, h, font.c_str(), assets_dir())) return 1;
@@ -122,18 +130,17 @@ int main(int argc, char **argv) {
     // night the whole wallpaper), and when LG composes the window over black
     // those pixels go dark: a black ring around each icon.
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-    LOG("home: ready in %.0f ms", double(SDL_GetPerformanceCounter() - t0) * 1000 / freq);
+    LOG("home: ready in %.0f ms", double(app::monotonic_ns() - t0) / 1e6);
 
     // Everything is in place before the first frame, so the screen appears
     // finished: the saved layout and wallpaper, the app list from the last run
     // and every icon. The live list replaces it once the app manager answers.
-    Luna luna;
     std::vector<App> shown;
     // 0 in flight, 1 mounted, 2 timed out (in flight), 3 failed (retry periodically)
     auto mounts = std::make_shared<int>(1);
     uint64_t next_mount_retry = 0;
     std::function<void()> try_jail_mounts;
-    if (luna.connect(shell::kHomeAppId)) {
+    if (has_luna) {
         const std::string data = kDataDir;
         // The jail mounts last until reboot, so usually the last run made
         // them; the folder's contents only show through the mount.
@@ -169,9 +176,9 @@ int main(int argc, char **argv) {
             *mounts = 1;
         } else {
             try_jail_mounts();
-            for (Uint32 start = SDL_GetTicks(); !*mounts && SDL_GetTicks() - start < kMountTimeoutMs;) {
+            for (uint64_t start = app::monotonic_ms(); !*mounts && app::monotonic_ms() - start < kMountTimeoutMs;) {
                 luna.pump();
-                SDL_Delay(5);
+                app::sleep_ms(5);
             }
             if (!*mounts) *mounts = 2;
         }
@@ -261,11 +268,11 @@ int main(int argc, char **argv) {
             json_object_put(params);
         };
         home.on_refresh_running = refresh_running;
-        home.on_tile = [window](const std::string &json) {
-            if (!lg_sdl::set_property(window, "lgtvLaunch", json.c_str())) LOG("home: can't set window properties");
+        home.on_tile = [&window](const std::string &json) {
+            if (!window.set_property("lgtvLaunch", json.c_str())) LOG("home: can't set window properties");
         };
-        home.on_tile_back = [window](const std::string &count) {
-            lg_sdl::set_property(window, "lgtvTileBack", count.c_str());
+        home.on_tile_back = [&window](const std::string &count) {
+            window.set_property("lgtvTileBack", count.c_str());
         };
     } else {
         LOG("home: no Luna bus");
@@ -273,62 +280,79 @@ int main(int argc, char **argv) {
         home.set_status("No apps: can't reach the TV's app manager");
         home.load_icons_now(kIconsTimeoutMs);
     }
-    LOG("home: first frame ready at %.0f ms", double(SDL_GetPerformanceCounter() - t0) * 1000 / freq);
+    LOG("home: first frame ready at %.0f ms", double(app::monotonic_ns() - t0) / 1e6);
 
-    Uint64 last = SDL_GetPerformanceCounter(), stats_start = last;
+    uint64_t last = app::monotonic_ns(), stats_start = last;
     int frames = 0;
     double worst = 0;
     bool first_frame = true;
     bool was_rendering = true;
-    for (bool running = true; running;) {
+    while (running) {
         luna.pump();
         if (*mounts == 3 && try_jail_mounts && shell::now_ms() >= next_mount_retry) {
             *mounts = 2;
             try_jail_mounts();
         }
-        SDL_Event e;
+        app::Event e;
         bool got = false;
         if (was_rendering || first_frame) {
-            got = SDL_PollEvent(&e) != 0;
+            got = window.poll_event(e);
         } else {
             int timeout = home.has_urgent_timer() ? 8 : (home.is_foreground() ? 16 : 100);
-            got = SDL_WaitEventTimeout(&e, timeout) != 0;
+            got = window.wait_event(e, timeout);
         }
-        for (; got; got = SDL_PollEvent(&e) != 0) {
-            if (e.type == SDL_QUIT) running = false;
-            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
-                SDL_Keycode key = e.key.keysym.sym;
-                int scancode = e.key.keysym.scancode;
-#ifdef LGTV_WEBOS
-                // LG's remote keys have scancodes but no keycode.
-                if (scancode == SDL_WEBOS_SCANCODE_BACK || scancode == SDL_WEBOS_SCANCODE_EXIT) key = SDLK_AC_BACK;
-                if (scancode == SDL_WEBOS_SCANCODE_CURSOR_HIDE) {
-                    if (e.type == SDL_KEYDOWN) home.pointer_hidden();
-                    continue;
-                }
-                if (scancode == SDL_WEBOS_SCANCODE_CURSOR_SHOW) continue;
-#endif
-                // Play/Pause on a tile opens its menu, as on tvOS.
-                if (scancode == kScancodePlay || scancode == SDL_SCANCODE_PAUSE) {
-                    if (e.type == SDL_KEYDOWN && !e.key.repeat) home.options();
-                    continue;
-                }
-                if (e.type == SDL_KEYDOWN) home.key_down(key, e.key.repeat);
-                else home.key_up(key);
+        for (; got; got = window.poll_event(e)) {
+            switch (e.type) {
+            case app::EventType::kQuit:
+                running = false;
+                break;
+            case app::EventType::kKeyDown:
+                home.key_down(e.key, e.repeat);
+                break;
+            case app::EventType::kKeyUp:
+                home.key_up(e.key);
+                break;
+            case app::EventType::kExitKey:
+                // Back and Exit come to us instead of LG's "exit the app?" dialog:
+                // a home screen never exits.
+                home.key_down(SDLK_AC_BACK, false);
+                break;
+            case app::EventType::kOptionsKey:
+                home.options();
+                break;
+            case app::EventType::kCursorHide:
+                home.pointer_hidden();
+                break;
+            case app::EventType::kCursorShow:
+            case app::EventType::kPointerLeave:
+                break;
+            case app::EventType::kFocusGained:
+                home.focus_gained();
+                break;
+            case app::EventType::kFocusLost:
+                home.focus_lost();
+                break;
+            case app::EventType::kPointerMove:
+                home.pointer_move(e.x, e.y);
+                break;
+            case app::EventType::kPointerDown:
+                home.pointer_move(e.x, e.y);
+                home.pointer_down();
+                break;
+            case app::EventType::kPointerUp:
+                home.pointer_move(e.x, e.y);
+                home.pointer_up();
+                break;
+            case app::EventType::kWheel:
+                if (e.wheel_y) home.wheel(e.wheel_y);
+                break;
+            case app::EventType::kNone:
+                break;
             }
-            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) home.focus_gained();
-            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) home.focus_lost();
-            if (e.type == SDL_MOUSEMOTION) home.pointer_move(float(e.motion.x), float(e.motion.y));
-            if ((e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) && e.button.button == SDL_BUTTON_LEFT) {
-                home.pointer_move(float(e.button.x), float(e.button.y));
-                if (e.type == SDL_MOUSEBUTTONDOWN) home.pointer_down();
-                else home.pointer_up();
-            }
-            if (e.type == SDL_MOUSEWHEEL && e.wheel.y) home.wheel(e.wheel.y);
         }
 
-        Uint64 now = SDL_GetPerformanceCounter();
-        double dt = double(now - last) / freq;
+        uint64_t now = app::monotonic_ns();
+        double dt = double(now - last) / 1e9;
         last = now;
 
         // Smooth vsync-locked timestep: when waking from idle, step by one
@@ -358,12 +382,12 @@ int main(int argc, char **argv) {
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         home.render(painter);
-        SDL_GL_SwapWindow(window);
+        window.swap();
         was_rendering = true;
-        if (++frames, now - stats_start >= 5 * freq) {
+        if (++frames, now - stats_start >= 5000000000ULL) {
             if (worst > 0) {
                 LOG("home: %d frames in %.1fs, worst frame %.1f ms", frames,
-                    double(now - stats_start) / freq, worst * 1000);
+                    double(now - stats_start) / 1e9, worst * 1000);
             }
             stats_start = now;
             frames = 0;
@@ -371,15 +395,13 @@ int main(int argc, char **argv) {
         }
         if (first_frame) {
             // The TV takes a while to show a new window; the first swap waits for it.
-            LOG("home: first frame shown at %.0f ms", double(SDL_GetPerformanceCounter() - t0) * 1000 / freq);
+            LOG("home: first frame shown at %.0f ms", double(app::monotonic_ns() - t0) / 1e6);
             first_frame = false;
         }
     }
 
-    SDL_GL_DeleteContext(gl);
-    SDL_DestroyWindow(window);
+    window.destroy();
     IMG_Quit();
     TTF_Quit();
-    SDL_Quit();
     return 0;
 }

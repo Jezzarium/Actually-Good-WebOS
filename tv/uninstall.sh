@@ -64,13 +64,18 @@ tv 'rm -f /var/lib/lgtv-tweaks/settingskey.js /var/lib/lgtv-tweaks/transitions.j
 rmdir /var/lib/lgtv-tweaks 2>/dev/null; true'
 
 step "Home button and power-on back to LG Home"
-tv 'rm -f /var/webos-profile/override/lgtvtweaks_profile.json'
-luna luna://com.webos.service.systemprofile/debug/rescan '{}'
-luna luna://com.webos.service.applicationmanager/setDefaultApp '{"category":"home","appId":"com.webos.app.home"}'
-# LG's default; LG Home then opens at power-on again.
-luna luna://com.webos.settingsservice/setSystemSettings '{"category":"general","settings":{"homeAutoLaunch":"on"}}'
-# default-home and trim-preloads turned these preloads off (netflix was already off).
-for app in com.webos.app.home com.webos.app.lgchannels com.webos.app.browser com.webos.app.voice amazon com.webos.app.livetv; do
+tv 'if [ -f /var/webos-profile/override/lgtvtweaks_profile.json ]; then
+    rm -f /var/webos-profile/override/lgtvtweaks_profile.json
+    luna-send -n 1 luna://com.webos.service.systemprofile/debug/rescan "{}" </dev/null >/dev/null
+fi'
+# If Home Chooser isn't installed to restore LG Home automatically on app
+# removal, restore setDefaultApp and LG Home preload ourselves.
+if ! tv "[ -d /media/developer/apps/usr/palm/applications/org.webosbrew.homechooser ]"; then
+    luna luna://com.webos.service.applicationmanager/setDefaultApp '{"category":"home","appId":"com.webos.app.home"}'
+    luna luna://com.webos.service.preloadmanager/setPreloadPolicy '{"application":{"id":"com.webos.app.home","isEnabled":true}}' >/dev/null
+fi
+# trim-preloads turned these preloads off (netflix was already off).
+for app in com.webos.app.lgchannels com.webos.app.browser com.webos.app.voice amazon com.webos.app.livetv; do
     luna luna://com.webos.service.preloadmanager/setPreloadPolicy "{\"application\":{\"id\":\"$app\",\"isEnabled\":true}}" >/dev/null
 done
 for cfg in com.webos.applicationManager.keepAliveApps com.webos.memorymanager.HomeGroup com.webos.memorymanager.KeepOnLaunchEx; do

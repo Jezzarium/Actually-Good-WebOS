@@ -3,11 +3,12 @@
 # and its SSH server), from this machine: tv/install.sh
 #
 # Builds both apps (downloading Apple's SF Pro first if it isn't there yet;
-# tools/get-sf-pro.sh), installs them, makes Home the TV's home (Home button and
-# power-on), keeps it resident, sends the Settings key to the Control Center and
-# installs the boot scripts that re-apply what LG resets. Safe to run again,
-# e.g. to update the apps. Removes the web Quick Settings (an earlier version) the
-# Control Center replaces. Undo with tv/uninstall.sh.
+# tools/get-sf-pro.sh), installs them, keeps Home resident, sends the Settings
+# key to the Control Center and installs the boot scripts. Default-Home
+# selection, boot persistence, idleApp fallback and LG Home preload management
+# are handled by webosbrew Home Chooser (org.webosbrew.homechooser). Safe to run
+# again, e.g. to update the apps. Removes the web Quick Settings (an earlier
+# version) the Control Center replaces. Undo with tv/uninstall.sh.
 #
 #   --trim-preloads     (default) install tv/trim-preloads (stops LG preloading unused non-dock apps)
 #   --no-trim-preloads  skip installing tv/trim-preloads
@@ -89,8 +90,19 @@ if tv "[ -d /media/developer/apps/usr/palm/applications/$OLD_SETTINGS_ID ]"; the
 fi
 
 step "boot scripts"
-scripts="settings-key default-home remote-pointer"
+scripts="settings-key remote-pointer"
 [ -n "$trim" ] && scripts="$scripts trim-preloads"
+# Remove legacy default-home script and profile override from older installs so
+# they don't fight webosbrew Home Chooser.
+tv "$KILLTREE
+rm -f /var/lib/webosbrew/init.d/default-home
+[ -f /tmp/default-home.pid ] && killtree \$(cat /tmp/default-home.pid) 2>/dev/null
+rm -f /tmp/default-home.pid
+if [ -f /var/webos-profile/override/lgtvtweaks_profile.json ]; then
+    rm -f /var/webos-profile/override/lgtvtweaks_profile.json
+    luna-send -n 1 luna://com.webos.service.systemprofile/debug/rescan '{}' </dev/null >/dev/null
+fi
+true"
 tv 'mkdir -p /var/lib/webosbrew/init.d /var/lib/lgtv-tweaks && cat > /var/lib/lgtv-tweaks/settingskey.js' < tv/settingskey.js
 # The app transitions, loaded into surface-manager by settings-key.
 for f in transitions.js Transitions.qml; do
@@ -99,13 +111,6 @@ done
 for s in $scripts; do
     tv "cat > /var/lib/webosbrew/init.d/$s && chmod 755 /var/lib/webosbrew/init.d/$s" < "tv/$s"
 done
-
-step "home at power-on and on the Home button"
-# bootd opens the system profile's home app at power-on (see tv/default-home).
-tv 'mkdir -p /var/webos-profile/override && cat > /var/webos-profile/override/lgtvtweaks_profile.json' < tv/home-profile.json
-luna luna://com.webos.service.systemprofile/debug/rescan '{}'
-luna luna://com.webos.settingsservice/setSystemSettings '{"category":"general","settings":{"homeAutoLaunch":"on"}}'
-luna luna://com.webos.service.applicationmanager/setDefaultApp "{\"category\":\"home\",\"appId\":\"$HOME_ID\"}"
 
 step "keep Home resident"
 for NAME in com.webos.applicationManager.keepAliveApps com.webos.memorymanager.HomeGroup com.webos.memorymanager.KeepOnLaunchEx; do
@@ -175,12 +180,17 @@ if isinstance(items, list):
 
 step "starting the boot scripts"
 # Stop a copy already running (with its children: its luna-send subscription and
-# the loop reading it), so an update takes effect. NO_BOOT_OPEN: the TV is in
-# use, so default-home only keeps LG Home out of memory instead of opening Home.
+# the loop reading it), so an update takes effect.
 for s in $scripts; do
     tv "$KILLTREE; [ -f /tmp/$s.pid ] && killtree \$(cat /tmp/$s.pid) 2>/dev/null; rm -f /tmp/$s.pid
-        NO_BOOT_OPEN=1 /var/lib/webosbrew/init.d/$s </dev/null >/dev/null 2>&1"
+        /var/lib/webosbrew/init.d/$s </dev/null >/dev/null 2>&1"
 done
+hc_choice=$(tv 'cat /var/lib/webosbrew/homechooser/home 2>/dev/null || true')
+if [ "$hc_choice" != "$HOME_ID" ]; then
+    echo
+    echo "NOTE: Home selection is managed by Home Chooser (org.webosbrew.homechooser)."
+    echo "      Install Home Chooser from Homebrew Channel, open it once, and select 'Home'."
+fi
 luna luna://com.webos.applicationManager/launch "{\"id\":\"$HOME_ID\"}"
 echo
 step done
