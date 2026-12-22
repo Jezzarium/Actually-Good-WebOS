@@ -631,9 +631,9 @@ void Panel::scroll_into_view(Page &page, bool snap) {
 void Panel::adjust(Cell &cell, int dir) {
     const Setting &s = tv_->get(cell.id);
     if (s.disabled || s.value.empty()) return;
-    unsigned now = SDL_GetTicks();
+    uint64_t now = shell::now_ms();
     SDL_Keycode key = dir > 0 ? SDLK_RIGHT : SDLK_LEFT;
-    held_count_ = key == held_key_ && now - held_last_ < 250 ? held_count_ + 1 : 0;
+    held_count_ = key == held_key_ && shell::since(now, held_last_) < 250 ? held_count_ + 1 : 0;
     held_key_ = key;
     held_last_ = now;
     // About two seconds from one end to the other when held.

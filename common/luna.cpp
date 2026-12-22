@@ -42,8 +42,8 @@ bool Luna::connect(const char *app_id) {
     LSError err;
     LSErrorInit(&err);
     LSHandle *sh = nullptr;
-    // LG's SDL registers the app's own name in this process, so fall back to an
-    // anonymous connection, which the app's role also allows.
+    // Register under the app's own ID (required for registerNativeApp); fall
+    // back to an anonymous connection if another handle already holds the name.
     if (!LSRegister(app_id, &sh, &err)) {
         report(app_id, err);
         LSErrorInit(&err);

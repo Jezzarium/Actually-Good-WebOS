@@ -824,7 +824,7 @@ bool Home::maybe_preload(const std::string &app_id, int min_mem_mb) {
 }
 
 void Home::update_preloads(bool animating) {
-    if (!foreground_home_ || !published_.front || leaving_until_ || moving_ ||
+    if (!foreground_home_ || !focused_ || !published_.front || leaving_until_ || moving_ ||
         tile_menu_.open || settings_.open || tiles_.empty() || app_meta_.empty()) {
         return;
     }
@@ -877,10 +877,13 @@ void Home::watch_control() {
             move_focus(kPill, c.pointer_button, 0, 0, false);
         }
     }
-    // Keep it loaded: it draws the pill.
+    // Keep it loaded: it draws the pill. Only reload while Home actually has
+    // focus: another overlay (LG Settings, Home Chooser, etc.) closes Control
+    // Center and takes focus, and reloading Control Center would dismiss it.
     uint64_t now = shell::now_ms();
     if (shared_.is_open() && (!c.alive_ms || shell::since(now, c.alive_ms) > kControlAlive) &&
-        (!preloaded_ms_ || shell::since(now, preloaded_ms_) > kPreloadInterval) && published_.front && on_launch) {
+        (!preloaded_ms_ || shell::since(now, preloaded_ms_) > kPreloadInterval) && focused_ && published_.front &&
+        on_launch) {
         LOG("home: the Control Center isn't running; loading it");
         preloaded_ms_ = now;
         // A launch reaching a copy that is running after all must not open it.
@@ -1000,6 +1003,7 @@ void Home::update(float dt) {
 }
 
 void Home::focus_gained() {
+    focused_ = true;
     holding_ = false;
     // Back from the app last opened from a tile: the file still names it
     // (settings-key writes Home's id a moment later), and the compositor is
@@ -1020,6 +1024,7 @@ void Home::focus_gained() {
 }
 
 void Home::focus_lost() {
+    focused_ = false;
     holding_ = false;
     held_long_ = false;
     hold_start_ms_ = 0;

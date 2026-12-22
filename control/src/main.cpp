@@ -1,4 +1,7 @@
 // The Control Center: a transparent overlay window over whatever is playing.
+// Built directly on Wayland + EGL + wl_webos_shell + Luna registerNativeApp
+// (no LG SDL2 windowing or struct-offset hooks).
+//
 // Over Home it draws the status pill (common/pill.h) as Home publishes it in
 // the shared state (common/shell_state.h). Under the pill it opens the panel
 // or the Inputs menu: from the pill (Home's focus or the pointer), or from
@@ -17,23 +20,21 @@
 #include "fonts.h"
 #include "gfx.h"
 #include "inputs.h"
-#include "lg_sdl.h"
 #include "log.h"
 #include "luna.h"
-#include "overlay.h"
 #include "panel.h"
 #include "pill.h"
 #include "shell_state.h"
 #include "spring.h"
 #include "tv.h"
+#include "window.h"
 
-#include <SDL.h>
 #include <SDL_image.h>
 #include <SDL_ttf.h>
-#include <SDL_webOS.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -43,7 +44,6 @@
 
 namespace {
 
-const int kScancodePlay = 450;  // LG remote's Play: not in SDL_webOS.h
 // tv/settings-key touches this just before it reloads the app hidden (Home
 // says so in the shared state instead). A relaunch that soon after is that
 // reload reaching a copy still running, not a request to open.
@@ -65,10 +65,7 @@ constexpr float kFocusStiffness = 260, kFocusDamping = 26;
 
 std::string assets_dir() {
     if (const char *env = std::getenv("CONTROL_ASSETS")) return env;
-    char *base = SDL_GetBasePath();  // .../bin/
-    std::string dir = std::string(base ? base : "./") + "../assets";
-    SDL_free(base);
-    return dir;
+    return app::exe_dir() + "../assets";
 }
 
 bool preload_relaunch(const shell::HomeState &home, long long &consumed_marker, uint64_t &consumed_preload_ms) {
@@ -85,6 +82,26 @@ bool preload_relaunch(const shell::HomeState &home, long long &consumed_marker, 
     if (home.preload_ms && home.preload_ms != consumed_preload_ms && shell::since(now, home.preload_ms) <= kPreloadAge) {
         consumed_preload_ms = home.preload_ms;
         return true;
+    }
+    return false;
+}
+
+std::string lifecycle_event(json_object *reply) {
+    std::string ev = get_string(reply, "event");
+    if (ev.empty()) ev = get_string(reply, "message");
+    return ev;
+}
+
+bool relaunch_is_hidden(json_object *reply) {
+    json_object *params = nullptr;
+    if (!json_object_object_get_ex(reply, "parameters", &params) &&
+        !json_object_object_get_ex(reply, "params", &params)) {
+        return false;
+    }
+    if (json_object_is_type(params, json_type_object)) return get_bool(params, "hidden");
+    if (json_object_is_type(params, json_type_string)) {
+        const char *s = json_object_get_string(params);
+        return s && std::strstr(s, "\"hidden\":true") != nullptr;
     }
     return false;
 }
@@ -120,44 +137,55 @@ int main(int argc, char **argv) {
     }
     bool start_hidden = argc > 1 && std::strstr(argv[1], "\"hidden\":true");
 
-    // Back and Exit come to us instead of LG's "exit the app?" dialog.
-    SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
-    SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0 || TTF_Init() != 0 || !(IMG_Init(IMG_INIT_PNG) & IMG_INIT_PNG)) {
-        LOG("init: %s", SDL_GetError());
-        return 1;
+    bool running = true;
+    bool relaunched = false;
+    Luna luna;
+    if (!luna.connect(shell::kControlAppId)) {
+        LOG("control: no Luna bus");
+    } else {
+        const char *reg_method =
+            (argc > 1 && std::strstr(argv[1], "\"registerApp\"")) ? "registerApp" : "registerNativeApp";
+        luna.subscribe(std::string("luna://com.webos.applicationManager/") + reg_method, R"({"subscribe":true})",
+                       [&relaunched, &running, reg_method](json_object *reply) {
+                           std::string ev = lifecycle_event(reply);
+                           if (ev == "relaunch") {
+                               if (relaunch_is_hidden(reply)) {
+                                   LOG("control: relaunch with hidden:true, ignored");
+                               } else {
+                                   relaunched = true;
+                               }
+                           } else if (ev == "close") {
+                               running = false;
+                           } else if (!get_bool(reply, "returnValue", true)) {
+                               LOG("control: %s: %s", reg_method, json_object_to_json_string(reply));
+                           }
+                       });
     }
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-    // An alpha channel: what isn't drawn shows the app (and video) below.
-    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
-    SDL_Window *window = SDL_CreateWindow("Control Center", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1920,
-                                          1080, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
-    if (!window) {
-        LOG("SDL_CreateWindow: %s", SDL_GetError());
-        return 1;
-    }
-    // Before the first frame: the compositor reads the type when it maps the surface.
-    bool overlay = lg_sdl::set_property(window, "_WEBOS_WINDOW_TYPE", "_WEBOS_WINDOW_TYPE_OVERLAY");
-    bool relaunch = overlay && overlay::hook_relaunch();
-    // Without them, an ordinary full-screen window that closes when done.
-    bool resident = overlay && relaunch;
-    if (!resident) LOG("control: not this SDL build's layout; running as a plain window");
-    if (start_hidden && !resident) return 0;
-    // An overlay is closed when another app comes to the front, unless it asks
-    // to stay: then surface-manager leaves it to the app (StarfishOverlaySurface.qml).
-    if (resident) lg_sdl::set_property(window, "keepWindowOnAppSwitch", "true");
-    if (start_hidden) lg_sdl::set_property(window, "windowPosX", "1920");
 
-    SDL_GLContext gl = SDL_GL_CreateContext(window);
-    if (!gl) {
-        LOG("SDL_GL_CreateContext: %s", SDL_GetError());
+    if (TTF_Init() != 0 || !(IMG_Init(IMG_INIT_PNG) & IMG_INIT_PNG)) {
+        LOG("init: TTF/IMG init failed");
         return 1;
     }
-    SDL_GL_SetSwapInterval(1);
-    int w, h;
-    SDL_GL_GetDrawableSize(window, &w, &h);
+
+    app::WindowOptions opts;
+    opts.app_id = shell::kControlAppId;
+    opts.title = "Control Center";
+    opts.width = 1920;
+    opts.height = 1080;
+    opts.overlay = true;
+    opts.alpha = true;
+    opts.start_hidden = start_hidden;
+    opts.keep_on_app_switch = true;
+    opts.back_exit_keys = true;
+
+    app::Window window;
+    if (!window.create(opts)) {
+        LOG("init: Window::create failed");
+        return 1;
+    }
+
+    int w = 0, h = 0;
+    window.drawable_size(&w, &h);
 
     Painter painter;
     if (!painter.init(w, h)) return 1;
@@ -165,8 +193,6 @@ int main(int argc, char **argv) {
     // alpha accumulated.
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-    Luna luna;
-    if (!luna.connect(shell::kControlAppId)) LOG("control: no Luna bus");
     Tv tv(luna);
     Bluetooth bt(tv);
     Panel panel;
@@ -227,7 +253,6 @@ int main(int argc, char **argv) {
         me.request_seq++;
     };
 
-    bool running = true;
     bool on_screen = !start_hidden;
     auto open = [&](Panel::Root root) {
         bool was_open = panel.is_open();
@@ -239,16 +264,14 @@ int main(int argc, char **argv) {
         }
         panel.open(root, over_home);
         pill_button = root_button();
-        if (resident) {
-            if (!on_screen) lg_sdl::set_property(window, "windowPosX", "0");
-            lg_sdl::set_property(window, "needFocus", "true");
-        }
+        if (!on_screen) window.set_property("windowPosX", "0");
+        window.set_property("needFocus", "true");
         on_screen = true;
     };
     // The remote goes back to the app at once; the panel fades out.
     auto close = [&](bool fade) {
         if (!panel.is_open()) return;
-        if (resident) lg_sdl::set_property(window, "needFocus", "false");
+        window.set_property("needFocus", "false");
         // Focus on the pill stays where it is: Home moves its own there. So
         // does the button of the menu that was open, if Home's focus is in the
         // pill (it opened the other one from there).
@@ -293,35 +316,44 @@ int main(int argc, char **argv) {
     bool premap = start_hidden;
     bool drew = true;
     bool was_panel_drawn = false;
+    uint64_t last_focus_release_ms = 0;
     Region region;
     PillFrame last_pill;
-    Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter();
+    uint64_t last = app::monotonic_ns();
     while (running) {
         luna.pump();
-        SDL_Event e;
+        app::Event e;
         // Off screen: wake for events every 50 ms. Over Home with nothing
         // changing: every 8 ms, so pill fades stay locked in step with Home.
-        bool got = drew || premap ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, on_screen ? 8 : 50);
-        for (; got; got = SDL_PollEvent(&e)) {
-            if (e.type == SDL_QUIT) running = false;
-            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED && !panel.is_open() &&
-                resident) {
+        bool got = drew || premap ? window.poll_event(e) : window.wait_event(e, on_screen ? 8 : 50);
+        for (; got; got = window.poll_event(e)) {
+            if (e.type == app::EventType::kQuit) {
+                running = false;
+                continue;
+            }
+            if (e.type == app::EventType::kFocusGained && !panel.is_open()) {
                 // The compositor gives a new overlay the remote even when it asks
                 // not to ("false" reads as true then); it lets go on a change.
-                lg_sdl::set_property(window, "needFocus", "true");
-                lg_sdl::set_property(window, "needFocus", "false");
+                // Rate-limit so a transient focus event can never loop.
+                uint64_t now_ms = shell::now_ms();
+                if (!last_focus_release_ms || shell::since(now_ms, last_focus_release_ms) >= 500) {
+                    last_focus_release_ms = now_ms;
+                    window.set_property("needFocus", "true", false);
+                    window.set_property("needFocus", "false", true);
+                }
+                continue;
             }
-            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_LEAVE) me.pointer_button = -1;
+            if (e.type == app::EventType::kPointerLeave) {
+                me.pointer_button = -1;
+                continue;
+            }
             bool pill_visible = panel.is_open() || (home_front() && home.pill_alpha > 0.5f);
-            if (e.type == SDL_MOUSEMOTION || e.type == SDL_MOUSEBUTTONUP) {
-                float x = e.type == SDL_MOUSEMOTION ? float(e.motion.x) : float(e.button.x);
-                float y = e.type == SDL_MOUSEMOTION ? float(e.motion.y) : float(e.button.y);
-                int button = pill_visible ? pill.hit(x, y) : -1;
-                if (e.type == SDL_MOUSEBUTTONUP) {
-                    if (e.button.button != SDL_BUTTON_LEFT) continue;
+            if (e.type == app::EventType::kPointerMove || e.type == app::EventType::kPointerUp) {
+                int button = pill_visible ? pill.hit(e.x, e.y) : -1;
+                if (e.type == app::EventType::kPointerUp) {
                     if (button >= 0) press_pill(button);
                     else if (panel.is_open()) {
-                        panel.pointer_move(x, y);
+                        panel.pointer_move(e.x, e.y);
                         panel.pointer_click();
                     }
                 } else if (!panel.is_open()) {
@@ -334,49 +366,45 @@ int main(int argc, char **argv) {
                     panel.set_active(false);
                     pill_button = button;
                 } else {
-                    if (panel.rect().contains(x, y)) panel.set_active(true);
-                    panel.pointer_move(x, y);
+                    if (panel.rect().contains(e.x, e.y)) panel.set_active(true);
+                    panel.pointer_move(e.x, e.y);
                 }
                 continue;
             }
             if (!panel.is_open()) continue;
-            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
-                SDL_Keycode key = e.key.keysym.sym;
-                int scancode = e.key.keysym.scancode;
-                // LG's remote keys have scancodes but no keycode.
-                if (scancode == SDL_WEBOS_SCANCODE_BACK || scancode == SDL_WEBOS_SCANCODE_EXIT) key = SDLK_AC_BACK;
-                if (scancode == SDL_WEBOS_SCANCODE_EXIT && e.type == SDL_KEYDOWN) {
-                    close(true);
-                    continue;
-                }
+            if (e.type == app::EventType::kExitKey) {
+                close(true);
+                continue;
+            }
+            if (e.type == app::EventType::kOptionsKey) {
+                if (panel.active()) panel.options();
+                continue;
+            }
+            if (e.type == app::EventType::kKeyDown || e.type == app::EventType::kKeyUp) {
                 if (!panel.active()) {
                     // Focus on the pill: Left/Right along it, Down back to the panel.
-                    if (e.type != SDL_KEYDOWN) {
-                        panel.key_up(key);
+                    if (e.type != app::EventType::kKeyDown) {
+                        panel.key_up(e.key);
                         continue;
                     }
                     int buttons = pill.gear() ? Pill::kButtons : Pill::kSettings;
-                    if (key == SDLK_LEFT || key == SDLK_RIGHT) {
-                        int next = pill_button + (key == SDLK_RIGHT ? 1 : -1);
+                    if (e.key == SDLK_LEFT || e.key == SDLK_RIGHT) {
+                        int next = pill_button + (e.key == SDLK_RIGHT ? 1 : -1);
                         if (next >= 0 && next < buttons) pill_button = next;
-                        else pill_focus[pill_button].v += (key == SDLK_RIGHT ? 4 : -4);  // bump at the ends
-                    } else if (key == SDLK_DOWN) {
+                        else pill_focus[pill_button].v += (e.key == SDLK_RIGHT ? 4 : -4);  // bump at the ends
+                    } else if (e.key == SDLK_DOWN) {
                         panel.set_active(true);
-                    } else if (key == SDLK_RETURN && !e.key.repeat) {
+                    } else if (e.key == SDLK_RETURN && !e.repeat) {
                         press_pill(pill_button);
-                    } else if ((key == SDLK_AC_BACK || key == SDLK_ESCAPE) && !e.key.repeat) {
+                    } else if ((e.key == SDLK_AC_BACK || e.key == SDLK_ESCAPE) && !e.repeat) {
                         close(true);
                     }
                     continue;
                 }
-                if (scancode == kScancodePlay || scancode == SDL_SCANCODE_PAUSE) {
-                    if (e.type == SDL_KEYDOWN && !e.key.repeat) panel.options();
-                    continue;
-                }
-                if (e.type == SDL_KEYDOWN) panel.key_down(key, e.key.repeat);
-                else panel.key_up(key);
+                if (e.type == app::EventType::kKeyDown) panel.key_down(e.key, e.repeat);
+                else panel.key_up(e.key);
             }
-            if (e.type == SDL_MOUSEWHEEL && e.wheel.y) panel.wheel(e.wheel.y);
+            if (e.type == app::EventType::kWheel && e.wheel_y) panel.wheel(e.wheel_y);
         }
 
         home = shared.home();
@@ -392,7 +420,8 @@ int main(int argc, char **argv) {
         }
         me.alive_ms = now;
         shared.set_control(me);
-        if (overlay::take_relaunch()) {
+        if (relaunched) {
+            relaunched = false;
             // The Settings key launches the app: open it, or close it when it
             // is already open.
             if (preload_relaunch(home, consumed_marker, consumed_preload_ms)) LOG("control: relaunch from a preload, ignored");
@@ -403,8 +432,8 @@ int main(int argc, char **argv) {
         tv.update();
         bt.update();
 
-        Uint64 counter = SDL_GetPerformanceCounter();
-        double elapsed = double(counter - last) / freq;
+        uint64_t counter = app::monotonic_ns();
+        double elapsed = double(counter - last) / 1e9;
         last = counter;
         if (elapsed > 0.05 && panel.is_open() && drew) LOG("control: slow frame %.0f ms", elapsed * 1000);
         // First frame after idle steps by one 60 Hz frame instead of the sleep
@@ -419,12 +448,11 @@ int main(int argc, char **argv) {
             pill_focus[i].target = !panel.active() && pill_button == i ? 1 : 0;
             if (pill_focus[i].step(dt, kFocusStiffness, kFocusDamping)) pill_animating = true;
         }
-        if (!resident && panel.faded_out()) break;
 
         // Where the window is and what it takes. Over Home the pill is always
         // there (faded out in the grid); elsewhere only while the panel is.
         bool pill_over_home = home_front();
-        bool want_on_screen = !panel.faded_out() || (pill_over_home && resident);
+        bool want_on_screen = !panel.faded_out() || pill_over_home;
         pill.set_gear(pill_over_home);
         if (!pill.gear()) pill_button = std::min<int>(pill_button, Pill::kControl);
         pill.refresh_clock();
@@ -453,13 +481,13 @@ int main(int argc, char **argv) {
         frame.backdrop = panel.backdrop_version();
         frame.minute = pill.minute();
 
-        if (want_on_screen && !on_screen && resident) {
-            lg_sdl::set_property(window, "windowPosX", "0");
+        if (want_on_screen && !on_screen) {
+            window.set_property("windowPosX", "0");
             on_screen = true;
             last_pill = PillFrame{};  // draw it
         }
-        if (!(want == region) && resident) {
-            if (!overlay::set_input_region(window, want.x, want.y, want.w, want.h)) {
+        if (!(want == region)) {
+            if (!window.set_input_region(want.x, want.y, want.w, want.h)) {
                 LOG("control: can't set the input region");
             }
             region = want;
@@ -483,11 +511,11 @@ int main(int argc, char **argv) {
             pill.draw(painter, frame.alpha, frame.focus, glyphs, frame.glass);
             if (panel_drawn) panel.render(painter);
         }
-        SDL_GL_SwapWindow(window);
+        window.swap();
         last_pill = frame;
-        if (!want_on_screen && resident && (on_screen || premap)) {
+        if (!want_on_screen && (on_screen || premap)) {
             // The empty frame is up: out of the way, so it costs the compositor nothing.
-            lg_sdl::set_property(window, "windowPosX", "1920");
+            window.set_property("windowPosX", "1920");
             on_screen = false;
             premap = false;
             drew = false;
@@ -495,10 +523,8 @@ int main(int argc, char **argv) {
         premap = false;
     }
 
-    SDL_GL_DeleteContext(gl);
-    SDL_DestroyWindow(window);
+    window.destroy();
     IMG_Quit();
     TTF_Quit();
-    SDL_Quit();
     return 0;
 }

@@ -2,13 +2,12 @@
 
 A native replacement for the web Quick Settings that used to be in `settings/`: picture, sound and power settings
 in a compact panel over whatever is playing, in the home screen's design. It also draws Home's
-status pill and its Inputs menu. C++ with SDL2 and OpenGL ES 2 like `home/`, sharing its drawing
-and Luna code, the pill and the state the two apps share (`common/`).
+status pill and its Inputs menu. C++ with direct Wayland + EGL + OpenGL ES 2 like `home/`, sharing its drawing,
+windowing and Luna code, the pill and the state the two apps share (`common/`).
 
 ```
 src/
   main.cpp       window, the pill, showing and hiding, the event loop
-  overlay.cpp    what LG's SDL can't do (below)
   tv.cpp         the settings: catalogue, reads, throttled writes, the exec route, the cache
   panel.cpp      the panel and the Inputs menu: pages, focus, drawing
   bluetooth.cpp  Bluetooth audio devices
@@ -17,28 +16,21 @@ assets/icons/    those, and the pill's three glyphs (pill-*.png, 192 px; tools/p
 tools/           install.sh (quick install), shot.sh (keys + screenshot), latency/ (open timing)
 ```
 
-## Hooks into LG's SDL
+## Wayland, `wl_webos_shell`, and SAM relaunch
 
-LG's SDL (the webOS port of 2.0.14 that ships on the TV) has no API for an overlay window, for
-hiding one, or for noticing a relaunch. `src/overlay.cpp` and `common/lg_sdl.cpp` (window
-properties, which Home also uses) reach into the library's private data for these, at offsets found by disassembling the copy on an LG OLED65C5PUA running
-webOS 10.3.1:
+Instead of going through LG's SDL2 build (which has no public API for overlay windows, hiding an
+overlay off screen, or receiving SAM relaunches), both apps use `common/window_wayland.cpp` to talk
+directly to webOS's public platform APIs:
 
-| What | Where | Why |
+| What | How | Why |
 |---|---|---|
-| The window's `wl_webos_shell_surface` | `SDL_Window` + 144 → driver data, + 56 | To set window properties: `_WEBOS_WINDOW_TYPE` (overlay), `windowPosX` (on or off screen), `needFocus` (take or give back the remote). SDL's `SDL_HINT_WEBOS_WINDOW_GROUP_*` hints don't work: without a real surface group the window is closed. |
-| SAM's relaunch | `SDL_VideoDevice` + 92 (a window function pointer) | LG's SDL answers a relaunch by calling this with the first window and sends no event. The app wraps it to learn that the Settings key was pressed again. |
-| The input region | `SDL_GetWindowWMInfo` (public API) | Over Home the window covers the screen but should only take the Magic Remote's pointer over the pill. The app binds `wl_compositor` on a Wayland event queue of its own (SDL's stays untouched) and sets the surface's input region: the pill, the whole screen while the panel is open (a click outside closes it), or nothing. The sysroot's SDL config leaves Wayland out of `SDL_SysWMinfo`, so `overlay.cpp` defines `SDL_VIDEO_DRIVER_WAYLAND` itself; LG's build fills in the display and surface. |
+| Window properties | `wl_webos_shell_surface_set_property` (`libwayland-webos-client`) | Sets `_WEBOS_WINDOW_TYPE` (overlay), `windowPosX` (on or off screen), `needFocus` (take or give back the remote), `keepWindowOnAppSwitch`, and Home's transition properties. |
+| SAM relaunches | `luna://com.webos.applicationManager/registerNativeApp` (`common/luna.cpp`) | Receives `relaunch` (Settings key pressed again) and `close` lifecycle events directly over Luna, ignoring `hidden:true` preload relaunches. |
+| Input region | `wl_surface_set_input_region` (`libwayland-client`) | Over Home the window covers the screen but only takes the Magic Remote pointer over the pill, the whole screen while the panel is open, or nothing. |
+| Magic Remote cursor | `wl_pointer_set_cursor(..., cursor_surface, 255, 255)` | webOS LSM's built-in convention for the native system arrow cursor (requires a non-null `wl_surface` so `QWaylandPointerPrivate` preserves the `(255, 255)` hotspot). |
 
-Another build of the library (a firmware update, another webOS version, another model) may lay
-these out differently. So before reading any of it the app compares the instructions that use
-those offsets (in the exported `Wayland_CreateWindow` and `callback_RegistNativeApp`) with
-the bytes they have in this build, checks that the shell surface really is a
-`wl_webos_shell_surface` (`wl_proxy_get_class`), and that the relaunch slot points into
-`libSDL2`. If anything differs it logs why and runs as an ordinary full-screen window that
-quits when closed: the settings still work, but not over the picture. Updating it for a new
-build means disassembling those two functions in that copy of `/usr/lib/libSDL2-2.0.so.0`
-and changing the offsets and bytes in `overlay.cpp` and `common/lg_sdl.cpp`.
+Because this uses only public Wayland/EGL/Luna protocols (no `libSDL2` struct offsets or firmware
+byte checks), it isn't tied to webOS 10.3.1's `libSDL2` build.
 
 ## The pill and Home
 

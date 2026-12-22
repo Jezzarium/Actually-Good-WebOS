@@ -143,7 +143,7 @@ private:
     // Remote auto-repeat: the longer a slider key is held, the bigger the step.
     SDL_Keycode held_key_ = 0;
     int held_count_ = 0;
-    unsigned held_last_ = 0;
+    uint64_t held_last_ = 0;
 
     float px_ = 0, py_ = 0;
 
