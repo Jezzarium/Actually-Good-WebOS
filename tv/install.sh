@@ -91,7 +91,14 @@ fi
 
 step "boot scripts"
 scripts="settings-key remote-pointer"
-[ -n "$trim" ] && scripts="$scripts trim-preloads"
+if [ -n "$trim" ]; then
+    scripts="$scripts trim-preloads"
+else
+    tv "$KILLTREE
+rm -f /var/lib/webosbrew/init.d/trim-preloads
+[ -f /tmp/trim-preloads.pid ] && killtree \$(cat /tmp/trim-preloads.pid) 2>/dev/null
+rm -f /tmp/trim-preloads.pid; true"
+fi
 # Remove legacy default-home script and profile override from older installs so
 # they don't fight webosbrew Home Chooser.
 tv "$KILLTREE
@@ -146,13 +153,13 @@ if isinstance(reasons, list):
         print(json.dumps({"configs": {name: reasons + added}}, separators=(",", ":")))
 ')
 [ -n "$new" ] && luna luna://com.webos.service.config/setConfigs "$new" >/dev/null
-# Keep the user's dock apps warm across switches and reduce eager swapping to f2io eMMC.
+# Keep the user's dock apps warm across switches.
 tv 'if [ -f /var/lib/lgtv-home/layout.json ]; then
     dock=$(awk "/\"order\"/ { in_order=1; next }
          in_order && /\]/ { exit }
          in_order && /\"/ { sub(/^[^\"]*\"/, \"\"); sub(/\".*$/, \"\"); n++; if (n <= 6) print }" /var/lib/lgtv-home/layout.json)
     rka=""
-    for app in youtube.leanback.v4 netflix $dock; do
+    for app in $dock; do
         case ",$rka," in
             *",\"$app\","*) ;;
             *) rka="${rka:+$rka,}\"$app\"" ;;
@@ -160,8 +167,7 @@ tv 'if [ -f /var/lib/lgtv-home/layout.json ]; then
     done
     [ -n "$rka" ] && luna-send -n 1 luna://com.webos.service.config/setConfigs \
         "{\"configs\":{\"com.webos.applicationManager.restrictedKeepAliveApps\":[$rka]}}" </dev/null >/dev/null
-fi
-[ -w /proc/sys/vm/swappiness ] && echo 40 > /proc/sys/vm/swappiness 2>/dev/null || true'
+fi'
 
 # Drop existing key filter entries so settings-key re-inserts them and
 # surface-manager reloads updated settingskey.js / transitions.js / Transitions.qml.
@@ -185,11 +191,17 @@ for s in $scripts; do
     tv "$KILLTREE; [ -f /tmp/$s.pid ] && killtree \$(cat /tmp/$s.pid) 2>/dev/null; rm -f /tmp/$s.pid
         /var/lib/webosbrew/init.d/$s </dev/null >/dev/null 2>&1"
 done
-hc_choice=$(tv 'cat /var/lib/webosbrew/homechooser/home 2>/dev/null || true')
-if [ "$hc_choice" != "$HOME_ID" ]; then
+if ! tv "[ -d /media/developer/apps/usr/palm/applications/org.webosbrew.homechooser ]"; then
     echo
-    echo "NOTE: Home selection is managed by Home Chooser (org.webosbrew.homechooser)."
-    echo "      Install Home Chooser from Homebrew Channel, open it once, and select 'Home'."
+    echo "NOTE: Home Chooser (org.webosbrew.homechooser) is not installed on the TV."
+    echo "      Install it from Homebrew Channel, open it once, and select 'Home'."
+else
+    hc_choice=$(tv 'cat /var/lib/webosbrew/homechooser/home 2>/dev/null || true')
+    if [ "$hc_choice" != "$HOME_ID" ]; then
+        echo
+        echo "NOTE: Home Chooser is installed, but 'Home' is not selected yet."
+        echo "      Open Home Chooser on the TV and select 'Home'."
+    fi
 fi
 luna luna://com.webos.applicationManager/launch "{\"id\":\"$HOME_ID\"}"
 echo
